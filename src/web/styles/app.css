@@ -2,6 +2,7 @@
   display: flex;
   flex-direction: column;
   height: 100vh;
+  height: 100dvh;
   overflow: hidden;
   background: var(--bg-desk);
 }
@@ -27,6 +28,12 @@
   min-width: 0;
 }
 
+.topbar-right,
+.topbar .status-pill,
+.brand-mark {
+  flex-shrink: 0;
+}
+
 .brand {
   display: flex;
   align-items: center;
@@ -36,6 +43,18 @@
   letter-spacing: -0.01em;
   color: var(--ink);
   white-space: nowrap;
+  min-width: 0;
+}
+
+.brand-name,
+.topbar-author > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.topbar-author {
+  min-width: 0;
+  max-width: 180px;
 }
 
 .brand-mark {
@@ -1120,7 +1139,7 @@
     display: flex;
   }
   .workbench {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .workbench[data-tab='list'] .editor-pane,
   .workbench[data-tab='list'] .preview-pane {
@@ -1137,5 +1156,48 @@
   .sidebar,
   .preview-pane {
     border: none;
+  }
+}
+
+@media (max-width: 780px) {
+  .topbar {
+    flex-direction: column;
+    align-items: stretch;
+    height: auto;
+    gap: 6px;
+    padding: 8px 10px;
+  }
+
+  .topbar-left {
+    justify-content: space-between;
+  }
+
+  /* The Settings action still lets users see and change their nickname. */
+  .topbar-author,
+  .topbar-detail {
+    display: none;
+  }
+
+  .topbar-right {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .topbar-right .btn {
+    min-width: 0;
+    min-height: 44px;
+    height: auto;
+    padding: 4px;
+    text-align: center;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .topbar-ai-status {
+    display: block;
+    color: var(--ink-secondary);
+    font-size: 10px;
+    line-height: 1.3;
   }
 }

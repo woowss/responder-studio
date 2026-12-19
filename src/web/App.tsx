@@ -504,38 +504,54 @@ export function App() {
         <div className="topbar-left">
           <div className="brand">
             <span className="brand-mark">R</span>
-            <span>{serverConfig.siteName}</span>
+            <span className="brand-name" title={serverConfig.siteName}>
+              {serverConfig.siteName}
+            </span>
           </div>
           <span className={`status-pill ${dirty ? 'dirty' : 'saved'}`}>
             {dirty ? '有未导出改动' : '已同步至本地'}
           </span>
           <button
             type="button"
-            className="btn btn-sm btn-ghost"
+            className="btn btn-sm btn-ghost topbar-author"
             title="点击修改出题人昵称"
             onClick={() => setModal({ kind: 'settings' })}
           >
-            出题人：{nickname || '匿名'}
+            <span>出题人：{nickname || '匿名'}</span>
           </button>
         </div>
 
         <div className="topbar-right">
-          <button type="button" className="btn" onClick={() => setModal({ kind: 'import' })}>
-            导入 .zip / .txt
+          <button
+            type="button"
+            className="btn"
+            aria-label="导入 .zip / .txt"
+            onClick={() => setModal({ kind: 'import' })}
+          >
+            <span>
+              导入<span className="topbar-detail"> .zip / .txt</span>
+            </span>
           </button>
           <button
             type="button"
             className="btn"
+            aria-label={aiAvailable ? 'AI 出题' : 'AI 出题（未配置）'}
+            title={aiAvailable ? undefined : 'AI 出题未配置'}
             onClick={() => setModal({ kind: 'ai', task: 'batch_generate' })}
           >
-            AI 出题{aiAvailable ? '' : '（未配置）'}
+            <span>
+              AI 出题{!aiAvailable && <span className="topbar-ai-status">（未配置）</span>}
+            </span>
           </button>
           <button
             type="button"
             className="btn btn-primary"
+            aria-label={`导出 .zip (${questions.length})`}
             onClick={() => setModal({ kind: 'export' })}
           >
-            导出 .zip ({questions.length})
+            <span>
+              导出<span className="topbar-detail"> .zip</span> ({questions.length})
+            </span>
           </button>
           <button type="button" className="btn" onClick={() => setModal({ kind: 'settings' })}>
             设置
