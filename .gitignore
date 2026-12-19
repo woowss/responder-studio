@@ -1,0 +1,18 @@
+node_modules/
+dist/
+coverage/
+samples/
+artifacts/
+*.log
+.DS_Store
+Thumbs.db
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/*
+!.vscode/extensions.json
+.idea/
