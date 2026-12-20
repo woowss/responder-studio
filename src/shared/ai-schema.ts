@@ -18,7 +18,7 @@ function arr(value: unknown, max: number): unknown[] {
 }
 const typeOf = (v: unknown): QuestionType => v === 0 || v === 1 || v === 2 ? v : fail();
 export function isValidTask(v: unknown): v is AiTaskType {
-  return v === 'format_convert' || v === 'review' || v === 'assess_difficulty' || v === 'suggest_distractors';
+  return v === 'format_convert' || v === 'review' || v === 'assess_difficulty' || v === 'suggest_distractors' || v === 'suggest_clues' || v === 'polish_stem' || v === 'review_and_polish';
 }
 function rating(v: unknown): 1 | 2 | 3 { return v === 1 || v === 2 || v === 3 ? v : fail(); }
 
@@ -51,6 +51,21 @@ export function aiInput(req: AiGenerateRequest): AiGenerateRequest['params'] {
     if (!q.options.some((v,i)=>!v.trim()&&!blockedSlots.includes(i))) fail();
     return {items,blockedSlots};
   }
+  if (req.task==='review_and_polish') {
+    if(items.length!==1 || ![items[0].content,items[0].answer,...(items[0].options??[]),...(items[0].info??[])].some(v=>v.trim()))fail();
+    return {items};
+  }
+  if (req.task === 'suggest_clues' || req.task === 'polish_stem') {
+    const q=items[0];
+    if(items.length!==1 || !q.content.trim() || !q.answer.trim()) fail();
+    if(req.task==='suggest_clues'){
+      const source=str(p.source,4000);
+      if(q.type!==2 || q.info?.length!==4 || !q.info.some(x=>!x.trim()) || !source.trim()) fail();
+      return {items,source};
+    }
+    if(q.type===0 && (!/^[A-D]$/.test(q.answer)||q.options?.length!==4||!q.options['ABCD'.indexOf(q.answer)].trim())) fail();
+    return {items};
+  }
   if (req.task !== 'assess_difficulty') return {items};
   const anchors = arr(p.anchors ?? [], 9).map(v => {
     const a = obj(v);
@@ -70,9 +85,15 @@ export function buildAiMessages(req: AiGenerateRequest) {
   let data: unknown = input;
   if (req.task === 'format_convert') {
     data = input.source!.split(/\r\n|\n|\r/).map((text,i)=>({line:i+1,text}));
-    instruction = '只定位原文明示的字段，不复述、改写、补写或猜答案。输出 {"questions":[{"type":0,"content":[[1,"题干原文"]],"answer":[[6,"A"]],"options":[[[2,"选项原文"]],null,null,null],"info":[],"notes":[]}]}。type: 0选择、1填空、2信息、不确定填null。每字段用[行号,该行唯一连续原文]列表，缺项为空列表；options/info 必须保持 A-D/1-4 顺序，缺的槽填null。只允许从明确的“答案：…”字段取答案；没有明确标识或识别不确定则留空。不要把选项标签、线索序号（例如①②③④）、题号或“答案：”当正文。选择题答案只能是明确标出的 A-D，或原文答案与唯一选项完全相同。';
+    instruction = '只定位原文明示的字段，不复述、改写、补写或猜答案。输出 {"questions":[{"type":0,"content":[[1,"题干原文"]],"answer":[[6,"A"]],"options":[[[2,"选项原文"]],null,null,null],"info":[],"notes":[]}]}。type: 0选择、1填空、2信息、不确定填null。每字段用[行号,该行唯一连续原文]列表；原文重复时用[行号,连续原文,起始列]，起始列为该行从零起算的 UTF-16 码元偏移（例如“A. A”中的选项文字用[行号,"A",3]）。缺项为空列表；options/info 必须保持 A-D/1-4 顺序，缺的槽填null。只允许从明确的“答案：…”字段取答案；没有明确标识或识别不确定则留空。不要把选项标签、线索序号（例如①②③④）、题号或“答案：”当正文。选择题答案只能是明确标出的 A-D，或原文答案与唯一选项完全相同。';
   } else if (req.task === 'suggest_distractors') {
     instruction = '只给已有选择题补文字干扰项；题干、正确答案、现有选项不可重写。slot 是从 0 开始的选项索引，只能填空白且不在 blockedSlots 中的错误选项。不确定时宁可留空。不能建议同义正确答案，也不要重复现有选项或其他建议。只返回 {"suggestions":[{"slot":1,"text":"干扰项"}]}。';
+  } else if (req.task === 'suggest_clues') {
+    instruction = '只给已有信息题补空白线索。四个槽零索引按难到易排列，已有线索位置不可变。只使用出题人提供的 source 中可直接引用的事实。建议文字 text 与 evidence 必须相同，且是 source 原文唯一必要的连续事实摘录；不能新写任何事实。前三条不得含答案原词或其明显变体。若不适合补齐，留空。仅返回 {"suggestions":[{"slot":0,"text":"事实摘录","evidence":"事实摘录"}]}。';
+  } else if (req.task === 'polish_stem') {
+    instruction = '只做最小的中文题干润色，仅修正措辞、错字、标点或语序。保留事实、数值、单位、否定、限制条件、专名和答案指向。不改选项、答案或线索。疑似事实错误或有歧义时原样保留并在 flags 指出，evidence 必须来自原题干。若没有把握，原样返回。仅返回 {"text":"建议题干","flags":[{"evidence":"原题干原文","message":"提醒"}]}。';
+  } else if (req.task === 'review_and_polish') {
+    instruction = '对唯一一道现有题同时做审阅和可选的最小题干润色。只返回 {"issues":[{"id":"1","severity":"warning","field":"content","evidence":"原文","message":"核对方向"}],"polish":{"text":"建议题干","flags":[]}}。审阅歧义、答案唯一性、选项及线索；每个证据必须逐字引用原字段（content、answer、options.0–3、info.0–3）。事实疑点只提醒核对。仅修改题干措辞，不得改事实、数字、单位、公式、否定、专名或答案。题干缺失、答案不完整、不需调整或不确定时 polish 为 null。不要生成题干、答案或选项来补缺。';
   } else if (req.task === 'review') {
     instruction = '仅质检，不给改写稿、答案、选项或线索。输出 {"issues":[{"id":"q1","severity":"warning","field":"content","evidence":"原文片段","message":"问题与核对方向"}]}。检查歧义、疑似无解多解、别名、待核实事实、选项失衡、信息题线索过早揭底或未递进。事实疑点是警告，不判定为错。字段仅 content、answer、options.0-3、info.0-3。证据必须逐字引用对应字段；没发现问题返回空数组。';
   } else {
@@ -87,53 +108,81 @@ export function validateAiTaskResponse(req: AiGenerateRequest, raw: string): AiG
   const task = req.task;
   if (task === 'format_convert') {
     const lines = input.source!.split(/\r\n|\n|\r/);
-    // Do not treat plain 1–4 clue numbering as a heading. A strong heading is
-    // explicitly tagged as a question, or a numbered line that reads as a question.
-    const headings = lines.flatMap((line,i) => {
-      const explicit = /^\s*(?:第\s*[0-9]+\s*题|(?:题目|问题|Q)\s*[0-9]+)\s*(?:[.．、:：)）]|\s|$)/i.test(line);
-      const numberedQuestion = /^\s*[0-9]{1,3}[.．、)）]\s*.+[？?]\s*$/.test(line);
-      return explicit || numberedQuestion ? [i+1] : [];
-    });
+    const explicitHeading = /^\s*(?:第\s*[0-9]+\s*题|(?:题目|问题|Q)\s*[0-9]+)\s*(?:[.．、:：)）]|\s|$)/i;
+    const questionPrefix = /^(?:(?:第\s*[0-9]+\s*题|(?:题目|问题|Q)\s*[0-9]+)\s*(?:[.．、:：)）]|$)|[0-9]{1,3}\s*[.．、)）])$/i;
+    const numberedQuestion = /^\s*[0-9]{1,3}[.．、)）]\s*.+[？?]\s*$/;
+    const optionLabel = /^(?:([A-D])\s*[.．、:：)）]|[（(]\s*([A-D])\s*[）)])/i;
+    const infoLabel = /^(?:(?:线索\s*)?([1-4])\s*[.．、:：)）]|([①②③④]))/;
+    const trailingLabel = (pattern: RegExp) => new RegExp('(?:^|\\s)(' + pattern.source.slice(1) + ')\\s*$', pattern.flags);
+    const optionTail = trailingLabel(optionLabel), infoTail = trailingLabel(infoLabel);
+    const isWrappedAnswer = /[（(]\s*(?:正确答案|参考答案|答案|answer)\s*[:：]$/i;
     let previousEnd = 0;
-    const alignedCircledMarkers = new Map<number, string>();
     const used = new Map<number,Array<[number,number]>>();
+    const tags = new Map<number, Array<[number,number]>>();
+    function mark(n: number, start: number, text: string) {
+      if (!text.trim()) return;
+      const ranges = tags.get(n) ?? [];
+      const at = start + text.length - text.trimStart().length;
+      ranges.push([at,at+text.trim().length]);
+      tags.set(n,ranges);
+    }
     const candidates = arr(data.questions, MAX_ITEMS).map(v => {
       const q = obj(v), local = new Set<number>();
+      const wholeNumberedClues = new Map<number,number>();
       function pick(value: unknown, cap: number, explicitAnswer = false, slot?: { index:number; info:boolean; last:[number,number] }): string {
         if (value === undefined || value === null) return '';
         let prev = 0;
         let rangesForSlotStart = true;
         const slices = arr(value, 40).map(part=>{
-          const pair = arr(part,2);
-          if (pair.length !== 2 || typeof pair[0] !== 'number' || !Number.isInteger(pair[0]) || pair[0] <= prev || pair[0] > lines.length) fail();
+          const pair = arr(part,3);
+          if (pair.length < 2 || typeof pair[0] !== 'number' || !Number.isInteger(pair[0]) || pair[0] <= prev || pair[0] > lines.length) fail();
           const n = pair[0]; prev = n;
           const s = str(pair[1], cap);
           const row = lines[n-1];
-          const i = row.indexOf(s);
-          if (!s.trim() || i < 0 || row.indexOf(s,i+1) !== -1) fail();
-          if (explicitAnswer && !/^(?:\s*|.*[\s（(])(?:正确答案|参考答案|答案|answer)\s*[:：]\s*$/i.test(row.slice(0,i))) return '';
-          if (explicitAnswer && !/^\s*[）)]?\s*$/.test(row.slice(i+s.length))) return '';
+          const hint = pair[2];
+          if (pair.length === 3 && (typeof hint !== 'number' || !Number.isInteger(hint) || hint < 0 || hint > row.length)) fail();
+          const i = typeof hint === 'number' ? hint : row.indexOf(s);
+          if (!s.trim() || i < 0 || row.slice(i,i+s.length) !== s ||
+            (hint === undefined && row.indexOf(s,i+1) !== -1)) fail();
+          const splitSurrogate = (at: number) => /[\uD800-\uDBFF]/.test(row.charAt(at-1)) && /[\uDC00-\uDFFF]/.test(row.charAt(at));
+          if (splitSurrogate(i) || splitSurrogate(i+s.length)) fail();
+          const prefix = row.slice(0,i), suffix = row.slice(i+s.length);
+          if (explicitAnswer && !/^(?:\s*|.*[\s（(])(?:正确答案|参考答案|答案|answer)\s*[:：]\s*$/i.test(prefix)) return '';
+          if (explicitAnswer && !/^\s*[）)]?\s*$/.test(suffix)) return '';
+          if (explicitAnswer) {
+            const marker = /(?:[（(]\s*)?(?:正确答案|参考答案|答案|answer)\s*[:：]\s*$/i.exec(prefix)?.[0];
+            if (marker) mark(n,i-marker.length,marker);
+            if (isWrappedAnswer.test(prefix.trim())) mark(n,i+s.length,suffix);
+          }
           if (slot) {
             if (n < slot.last[0] || (n === slot.last[0] && i <= slot.last[1])) fail();
-            const leadingCircled = slot.info ? /^\s*([①②③④])/.exec(row)?.[1] : undefined;
-            if (leadingCircled && (!rangesForSlotStart || row.slice(0,i).trim() !== leadingCircled ||
-              '①②③④'.indexOf(leadingCircled) !== slot.index)) fail();
+            const pattern = slot.info ? infoLabel : optionLabel;
+            const leading = pattern.exec(row.trimStart());
+            const priorRanges = used.get(n) ?? [];
+            const before = Math.max(0,...priorRanges.filter(([,end])=>end<=i).map(([,end])=>end));
+            const gap = row.slice(before,i);
+            const tail = (slot.info ? infoTail : optionTail).exec(gap);
+            const label = tail?.[1];
+            const start = label ? before+gap.lastIndexOf(label) : -1;
+            const candidateLabel = label ? pattern.exec(label) : null;
+            if (leading?.[2] && slot.info && (!rangesForSlotStart || !candidateLabel || row.slice(0,start).trim())) fail();
             if (rangesForSlotStart) {
-              const prefix = row.slice(0,i);
-              const candidateLabel = slot.info ? /(?:^|\s)(?:线索\s*)?([1-4])\s*[.．、:：)）]\s*$/.exec(prefix)
-                : /(?:^|\s)([A-Da-d])\s*[.．、:：)）]\s*$/.exec(prefix);
-              if (candidateLabel && (slot.info ? Number(candidateLabel[1])-1 : 'ABCD'.indexOf(candidateLabel[1].toUpperCase())) !== slot.index) fail();
-              if (slot.info && /^\s*[①②③④]\s*$/.test(prefix)) {
-                const marker = prefix.trim();
-                if ('①②③④'.indexOf(marker) !== slot.index) fail();
-                alignedCircledMarkers.set(n, marker);
+              if (candidateLabel) {
+                const index = slot.info
+                  ? candidateLabel[1] ? Number(candidateLabel[1])-1 : '①②③④'.indexOf(candidateLabel[2])
+                  : 'ABCD'.indexOf((candidateLabel[1] ?? candidateLabel[2]).toUpperCase());
+                if (index !== slot.index) fail();
+                mark(n,start,label!);
+                if (slot.info && !row.slice(0,start).trim() && !suffix.trim() && candidateLabel[1]) {
+                  wholeNumberedClues.set(n,index);
+                }
+              } else if (leading || pattern.test(gap.trimStart())) {
+                fail(); // Missing or misaligned marker must never move text to another slot.
               }
-              // Never silently move an explicitly labelled slot to a different slot.
-              const leading = slot.info ? /^\s*(?:线索\s*)?([1-4])\s*[.．、:：)）]/.exec(row) : /^\s*([A-Da-d])\s*[.．、:：)）]/.exec(row);
-              if (leading && !candidateLabel) fail();
             }
             slot.last[0] = n; slot.last[1] = i;
           }
+          if (!slot && !explicitAnswer && (questionPrefix.test(prefix.trim()) || /^(?:题干|备注)\s*[:：]$/.test(prefix.trim()))) mark(n,0,prefix);
           rangesForSlotStart = false;
           const ranges = used.get(n) ?? [];
           if (ranges.some(([a,b])=>i<b && i+s.length>a)) fail();
@@ -165,7 +214,14 @@ export function validateAiTaskResponse(req: AiGenerateRequest, raw: string): AiG
       if (!local.size) fail();
       const sourceLines = [...local].sort((a,b)=>a-b);
       const start = sourceLines[0], end = sourceLines[sourceLines.length-1];
-      if (start <= previousEnd || headings.some(heading=>heading > start && heading <= end)) {
+      const isClueRun = (n: number) => {
+        const index = wholeNumberedClues.get(n);
+        if (index === undefined || type !== 2 || !content.trim()) return false;
+        return (index > 0 && wholeNumberedClues.get(n-1) === index-1)
+          || (index < 3 && wholeNumberedClues.get(n+1) === index+1);
+      };
+      if (start <= previousEnd || lines.slice(start,end).some((row,i) =>
+        explicitHeading.test(row) || (numberedQuestion.test(row) && !isClueRun(start+i+1)))) {
         throw new Error('题目来源范围交叉或跨越题号。请拆成单题粘贴，再逐题核对。');
       }
       previousEnd = end;
@@ -173,21 +229,69 @@ export function validateAiTaskResponse(req: AiGenerateRequest, raw: string): AiG
     });
     const unmappedLines = lines.flatMap((s,i) => {
       const ranges = (used.get(i+1) ?? []).sort(([a],[b])=>a-b);
-      let rem = '', end=0;
-      for (const [a,b] of ranges) { rem+=s.slice(end,a); end=b; }
-      rem+=s.slice(end);
-      const circled = alignedCircledMarkers.get(i+1);
-      if (circled && rem.trim() === circled) return [];
+      // Inspect each untouched gap independently: a real residue such as "200"
+      // or "ad" must not disappear just because a neighbouring option had a label.
+      const combined = [...ranges,...(tags.get(i+1) ?? [])].sort(([a],[b])=>a-b);
+      let end=0;
+      const gaps: string[] = [];
+      for (const [a,b] of combined) {
+        if(a>end) gaps.push(s.slice(end,a));
+        end=Math.max(end,b);
+      }
+      gaps.push(s.slice(end));
       const heading = (['选择题','填空题','线索题','信息题'] as const).indexOf(s.trim() as '选择题' | '填空题' | '线索题' | '信息题');
       if (!ranges.length && heading !== -1) {
         const next = candidates.find(q=>q.sourceLines[0] > i+1);
         // Suppress only a standalone heading leading directly into a matching candidate.
         if (next?.type === Math.min(heading,2) && lines.slice(i+1,next.sourceLines[0]-1).every(row=>!row.trim())) return [];
       }
-      const structuralOnly = ranges.length > 0 && /^(?:\s|[.．、:：)）(（]|(?:第)?[0-9]+(?:题)?|[A-Da-d]|题干|选项|线索|正确答案|参考答案|答案|备注|answer)+$/i.test(rem);
-      return rem.trim() && !structuralOnly ? [i+1] : [];
+      return gaps.some(gap=>gap.trim()) ? [i+1] : [];
     });
     return {task,candidates,unmappedLines};
+  }
+  if (task==='suggest_clues') {
+    const q=input.items![0], source=input.source!;
+    const norm=(v:string)=>v.normalize('NFKC').toLowerCase().replace(/[\p{P}\s]/gu,'');
+    const answer=norm(q.answer);
+    if(!answer) fail();
+    const seen=new Set(q.info!.filter(v=>v.trim()).map(norm));
+    const slots=new Set<number>();
+    const suggestions=arr(data.suggestions,4).map(v=>{
+      const x=obj(v),slot=x.slot,text=str(x.text,MAX_INFO_BYTES).trim(),evidence=str(x.evidence,MAX_INFO_BYTES).trim();
+      const key=norm(text);
+      if(typeof slot!=='number'||!Number.isInteger(slot)||slot<0||slot>3||q.info![slot].trim()||slots.has(slot)||!key||
+        seen.has(key)||text!==evidence||!source.includes(evidence)||/[\r\n]/.test(text)||key.includes(answer)) fail();
+      slots.add(slot);seen.add(key);return {slot,text,evidence};
+    }).sort((a,b)=>a.slot-b.slot);
+    return {task,suggestions};
+  }
+  if (task==='review_and_polish') {
+    const review=validateAiTaskResponse({...req,task:'review'},JSON.stringify({issues:data.issues}));
+    if(review.task!=='review')fail();
+    let polish:Extract<AiGenerateResult,{task:'review_and_polish'}>['polish']=null;
+    if(data.polish!==null && data.polish!==undefined){
+      try {
+        const checked=validateAiTaskResponse({...req,task:'polish_stem'},JSON.stringify(data.polish));
+        if(checked.task==='polish_stem')polish={text:checked.text,flags:checked.flags};
+      } catch { /* 审阅可用；未通过保真校验的润色不展示为可采纳建议。 */ }
+    }
+    return {task,issues:review.issues,polish};
+  }
+  if (task==='polish_stem') {
+    const original=input.items![0].content;
+    const proposed=str(data.text,MAX_CONTENT_BYTES).trim();
+    if(!proposed || proposed.length>original.trim().length*1.35+10 || proposed.length<original.trim().length*.65) fail();
+    // Never apply a wording suggestion that changes delimited LaTeX source.
+    const formulas=(v:string)=>v.match(/\\\[[\s\S]*?\\\]|\\\([^\n]*?\\\)|\$\$[\s\S]*?\$\$|(?<!\\)\$[^\n$]+\$/g)??[];
+    if(JSON.stringify(formulas(original))!==JSON.stringify(formulas(proposed))) fail();
+    const essential=(s:string)=>s.normalize('NFKC').match(/(?:\d+(?:[.,]\d+)*|[+-−×÷±=<>≤≥%℃°]|[零〇一二两三四五六七八九十百千万亿]+|毫克|克|千克|公斤|吨|毫米|厘米|千米|公里|米|毫升|升|摄氏度|秒|小时|年|月|日|kg|mg|cm|mm|km|不得|不应|不能|不可能|不正确|不属于|不符合|不包含|不包括|不是|不|无|未|非|最少|最多|至少|至多|仅|只|除外)/gu)??[];
+    if(JSON.stringify(essential(original))!==JSON.stringify(essential(proposed))) fail();
+    const flags=arr(data.flags,8).map(v=>{
+      const f=obj(v),evidence=str(f.evidence,500).trim(),message=str(f.message,600).trim();
+      if(!evidence||!message||!original.includes(evidence))fail();
+      return {evidence,message};
+    });
+    return {task,text:proposed,flags};
   }
   if (task==='suggest_distractors') {
     const q=input.items![0];
@@ -230,7 +334,7 @@ export function validateAiTaskResponse(req: AiGenerateRequest, raw: string): AiG
     const complete = item.content.trim() && item.answer.trim() &&
       (item.type !== 0 || (/^[A-D]$/i.test(item.answer.trim()) && item.options?.length === 4 && item.options.every(x=>x.trim()))) &&
       (item.type !== 2 || (item.info?.length === 4 && item.info.every(x=>x.trim())));
-    return {id,level:complete?level:null,reason:complete?reason:'题目不完整，待人工。'};
+    return {id,level:complete?level:null,reason:complete?reason:'可供评估的文字不足；图片和音频未发送，请人工标注。'};
   });
   for (const id of items.keys()) if (!seen.has(id)) ratings.push({id,level:null,reason:'未返回评级，待人工。'});
   return {task,ratings};

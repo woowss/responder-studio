@@ -8,6 +8,39 @@ import { aiInput, validateAiTaskResponse } from '../src/shared/ai-schema.js';
 import { redactSecrets } from '../src/shared/redact.js';
 
 describe('AI schema validation & secret redaction', () => {
+  it('returns a single-question review and accepts only grounded, formula-preserving wording', () => {
+    const q={id:'1',type:1 as const,content:'根据 $f(x)=x^2$，求其值。',answer:'1'};
+    const req={task:'review_and_polish' as const,params:{items:[q]}};
+    const issues=[{id:'1',field:'content',evidence:'求其值',message:'应明确变量取值。',severity:'warning'}];
+    const parse=(text:string)=>validateAiTaskResponse(req,JSON.stringify({issues,polish:{text,flags:[]}}));
+    expect(parse('已知 $f(x)=x^2$，求其值。')).toMatchObject({task:'review_and_polish',issues,polish:{text:'已知 $f(x)=x^2$，求其值。'}});
+    expect(parse('已知 $g(x)=x^2$，求其值。')).toMatchObject({issues,polish:null});
+    expect(validateAiTaskResponse({...req,params:{items:[{...q,answer:''}]}},JSON.stringify({issues,polish:{text:q.content,flags:[]}}))).toMatchObject({issues,polish:null});
+    expect(()=>aiInput({...req,params:{items:[q,{...q,id:'2'}]}})).toThrow();
+  });
+
+  it('extracts only factual clue evidence from author-supplied source into missing slots', () => {
+    const q={id:'1',type:2 as const,content:'猜城市',answer:'成都',info:['已有线索','','','']};
+    const req={task:'suggest_clues' as const,params:{items:[q],source:'作者提供：四川省省会。成都有遗址。'}};
+    const parse=(suggestions:unknown[])=>validateAiTaskResponse(req,JSON.stringify({suggestions}));
+    expect(parse([{slot:2,text:'四川省省会。',evidence:'四川省省会。'}])).toMatchObject({suggestions:[{slot:2}]});
+    for (const wrong of [
+      {slot:0,text:'四川省省会。',evidence:'四川省省会。'},
+      {slot:2,text:'成都有遗址。',evidence:'成都有遗址。'},
+      {slot:2,text:'虚构身份',evidence:'四川省省会。'},
+      {slot:2,text:'虚构身份',evidence:'虚构身份'},
+    ]) expect(()=>parse([wrong])).toThrow();
+    expect(()=>aiInput({...req,params:{...req.params,source:''}})).toThrow();
+  });
+  it('keeps numbers and limiting or negative words when proposing a stem polish', () => {
+    const q={id:'1',type:1 as const,content:'以下不低于 12 公斤的选项是什么？',answer:'苹果'};
+    const req={task:'polish_stem' as const,params:{items:[q]}};
+    const parse=(text:string,flags:unknown[]=[])=>validateAiTaskResponse(req,JSON.stringify({text,flags}));
+    expect(parse('哪个选项不低于 12 公斤？',[{evidence:'不低于',message:'保留比较关系'}])).toMatchObject({task:'polish_stem'});
+    for(const t of ['哪个选项低于 12 公斤？','哪个选项不低于 13 公斤？','哪个选项不低于 12 克？',''])expect(()=>parse(t)).toThrow();
+    expect(()=>parse(q.content,[{evidence:'凭空证据',message:'问题'}])).toThrow();
+  });
+
   it('allows suggestions only for eligible blank distractors and rejects authored, duplicate, or media slots', () => {
     const q = {id:'1',type:0 as const,content:'角度是多少？',answer:'B',options:['90°','180°','','']};
     const req = {task:'suggest_distractors' as const,params:{items:[q],blockedSlots:[3]}};
@@ -67,6 +100,38 @@ describe('AI schema validation & secret redaction', () => {
     expect(validateAiTaskResponse({...req,params:{source:source.replace('有山','有山 ③级')}},JSON.stringify({questions:[literalInner]}))).toMatchObject({
       candidates:[{info:['在亚洲','有山 ③级','临海','是首都']}],unmappedLines:[],
     });
+  });
+
+  it('enforces bracketed option labels and exposes unconsumed source text',()=>{
+    const source = 'Q1. 找选项？\n(A) 100 200\n（B） 上海 ad\nC. 南京\nD. 苏州\n答案：B';
+    const req = {task:'format_convert' as const,params:{source}};
+    const question = {type:0,content:[[1,'找选项？']], options:[[[2,'100']],[[3,'上海']],[[4,'南京']],[[5,'苏州']]],answer:[[6,'B']]};
+    const convert = (q: unknown, text=source) => validateAiTaskResponse({...req,params:{source:text}},JSON.stringify({questions:[q]}));
+    expect(convert(question)).toMatchObject({candidates:[{answer:'B',options:['100','上海','南京','苏州']}],unmappedLines:[2,3]});
+    expect(convert(question,source.replace(' 200','').replace(' ad',''))).toMatchObject({unmappedLines:[]});
+    expect(()=>convert({...question,options:[[[3,'上海']],null,question.options[2],question.options[3]]})).toThrow();
+    expect(()=>convert({...question,options:[question.options[0],[[3,'（B） 上海']],question.options[2],question.options[3]]})).toThrow();
+    const inline = 'Q1. 找选项？\n(A) 100 （B） 上海\nC. 南京\nD. 苏州\n答案：B';
+    expect(convert({...question,options:[null,[[2,'上海']],[[3,'南京']],[[4,'苏州']]],answer:[[5,'B']]},inline)).toMatchObject({unmappedLines:[2]});
+  });
+
+  it('accepts a verified consecutive numbered clue run but cannot cross explicit question headings',()=>{
+    const source = 'Q1. 请猜地点\n1. 它叫什么？\n2. 它在亚洲？\n3. 临海\n4. 是首都\n答案：东京';
+    const question = {type:2,content:[[1,'请猜地点']],info:[[[2,'它叫什么？']],[[3,'它在亚洲？']],[[4,'临海']],[[5,'是首都']]],answer:[[6,'东京']]};
+    const convert = (q: unknown, text=source) => validateAiTaskResponse({task:'format_convert',params:{source:text}},JSON.stringify({questions:[q]}));
+    expect(convert(question)).toMatchObject({candidates:[{info:['它叫什么？','它在亚洲？','临海','是首都']}],unmappedLines:[]});
+    expect(()=>convert(question,source.replace('2. 它在亚洲？','Q2. 它在亚洲？'))).toThrow(/题号/);
+    expect(()=>convert({...question,info:[[[2,'它叫什么？']],null,null,null]})).toThrow(/题号/);
+  });
+
+  it('supports exact UTF-16 columns for text repeated in its own label',()=>{
+    const source = 'Q1. 找选项？\nA. A\nB. 上海\nC. 南京\nD. 苏州\n答案：A';
+    const question = {type:0,content:[[1,'找选项？']],options:[[[2,'A',3]],[[3,'上海']],[[4,'南京']],[[5,'苏州']]],answer:[[6,'A']]};
+    const convert = (q: unknown) => validateAiTaskResponse({task:'format_convert',params:{source}},JSON.stringify({questions:[q]}));
+    expect(convert(question)).toMatchObject({candidates:[{options:['A','上海','南京','苏州'],answer:'A'}],unmappedLines:[]});
+    for(const pos of [[2,'A'],[2,'A',0],[2,'A',2],[2,'A',-1]]) {
+      expect(()=>convert({...question,options:[[pos],...question.options.slice(1)]})).toThrow();
+    }
   });
 
   it('requires grounded review evidence and abstains for incomplete ratings',()=>{

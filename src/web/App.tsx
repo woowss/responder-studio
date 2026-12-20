@@ -1,3 +1,4 @@
+import { QUESTION_LEVEL_LABELS, QUESTION_TYPE_LABELS } from '../shared/constants.js';
 import { parseLegacyTxt } from '../shared/legacy-txt.js';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
@@ -36,6 +37,7 @@ import {
   putMediaBatch,
   putMediaRecord,
   putQuestion,
+  replaceQuestionStem,
   putQuestionsBatch,
 } from './db/indexed-db.js';
 import { formatBytes, type IngestedMediaOutcome } from './media/media-utils.js';
@@ -66,6 +68,15 @@ function loadClientAiFromStorage(): ClientAiConfig | null {
     // ignore
   }
   return null;
+}
+
+function BrandMark() {
+  const path = import.meta.env.VITE_RESPONDER_LOGO?.trim();
+  const logo = path && /^\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_.-]+\.(?:svg|png|webp|jpe?g)$/i.test(path) ? path : '';
+  const [failed, setFailed] = useState(false);
+  return logo && !failed
+    ? <span className="brand-mark brand-mark-custom" aria-hidden="true"><img src={logo} alt="" width={44} height={44} onError={() => setFailed(true)} /></span>
+    : <span className="brand-mark" aria-hidden="true">R</span>;
 }
 
 export function App() {
@@ -111,7 +122,7 @@ export function App() {
     | { kind: 'export' }
     | { kind: 'import' }
     | { kind: 'settings' }
-    | { kind: 'ai'; task: Exclude<AiTaskType, 'suggest_distractors'>; single?: boolean }
+    | { kind: 'ai'; task: Exclude<AiTaskType, 'suggest_distractors' | 'suggest_clues' | 'polish_stem' | 'review_and_polish'>; single?: boolean }
   >(null);
   const [importSource, setImportSource] = useState('');
   const [importMode, setImportMode] = useState<'file' | 'text'>('file');
@@ -132,7 +143,7 @@ export function App() {
   }, []);
 
   const localPasteQs = useMemo(() => {
-    if (importSource.length > 16000 || !/^\s*[123]\s+[012]\s*$/m.test(importSource)) return [];
+    if (importSource.length > 1_000_000 || !/^\s*[123]\s+[012]\s*$/m.test(importSource)) return [];
     const parsed = parseLegacyTxt(importSource, nickname);
     return parsed.errors.length ? [] : parsed.questions;
   }, [importSource, nickname]);
@@ -289,13 +300,14 @@ export function App() {
     });
   }, [questions, filters]);
 
-  const aiAvailable =
-    (serverConfig.aiEnabled && !OFFLINE_BUILD) ||
-    Boolean(
-      clientAiConfig?.endpoint?.trim() &&
-        clientAiConfig?.model?.trim() &&
-        (serverConfig.allowClientAiConfig || OFFLINE_BUILD),
-    );
+  const activeClientAi = clientAiConfig?.endpoint?.trim() && clientAiConfig.model?.trim() &&
+    (serverConfig.allowClientAiConfig || OFFLINE_BUILD) ? clientAiConfig : null;
+  const aiAvailable = (serverConfig.aiEnabled && !OFFLINE_BUILD) || Boolean(activeClientAi);
+  let aiDestination = '站点配置的 AI 服务';
+  if (activeClientAi) {
+    try { aiDestination = new URL(activeClientAi.endpoint).host || '设置中的自定义接口'; }
+    catch { aiDestination = '设置中的自定义接口（请核对地址）'; }
+  }
 
   function saveNickname(name: string) {
     const clean = name.trim();
@@ -395,6 +407,7 @@ export function App() {
     if (!selectedQuestion) return;
     const delUid = selectedQuestion.uid;
     await deleteQuestion(delUid);
+    setBatchIds(ids => ids.filter(id => id !== delUid));
     setQuestions((prev) => {
       const next = prev.filter((q) => q.uid !== delUid);
       setSelectedUid((curr) => (curr === delUid ? (next[0]?.uid ?? null) : curr));
@@ -447,7 +460,7 @@ export function App() {
     setHighlight(records.map((q) => q.uid));
     setImportSource('');
     setMobileTab('list');
-    notify(`已将 ${records.length} 道 整理后的草稿（draft）加入本地题库，请人工核对后再切为 ready。`);
+    notify(`已将 ${records.length} 道整理后的草稿（draft）加入本地题库，请人工核对后再切为 ready。`);
   }
 
   async function handleCleanupUnusedMedia(): Promise<number> {
@@ -493,7 +506,7 @@ export function App() {
           }}
         >
           <div className="brand">
-            <span className="brand-mark">R</span>
+            <BrandMark />
             <span>{serverConfig.siteName}</span>
           </div>
           <div className="field-hint">当前站点已开启共享访问口令保护，请输入口令继续。</div>
@@ -534,6 +547,26 @@ export function App() {
           scope={pasteImport ? 'paste' : single ? undefined : 'batch'}
           initialSource={pasteImport ? importSource : undefined}
           onSourceChange={pasteImport ? setImportSource : undefined}
+          localPreview={pasteImport && localPasteQs.length > 0 ? <section className="bank-local-preview" aria-label="本地导入预览">
+            <h2>核对旧版标准文本</h2>
+            <p>本机识别 {localPasteQs.length} 道题，存入时保留原题型和难度，不发送给 AI。</p>
+            <ol>{localPasteQs.map((q, index) => <li key={index}>
+              <span>{QUESTION_TYPE_LABELS[q.type]} · {QUESTION_LEVEL_LABELS[q.level]}</span>
+              <div>{q.content}</div>
+              {q.options?.map((option, i) => <div key={i}>{String.fromCharCode(65+i)}. {option}</div>)}
+              {q.info?.map((clue, i) => <div key={i}>线索 {i+1}：{clue}</div>)}
+              <strong>答案：{q.answer}</strong>
+            </li>)}</ol>
+            <button type="button" className="btn btn-primary" disabled={localImportBusy} onClick={async ()=>{
+              setLocalImportBusy(true);
+              try {
+                await handleApplyImport(localPasteQs, [], 'keep_local', `已从标准文本导入 ${localPasteQs.length} 道题`);
+                setImportSource('');
+                returnToLibrary();
+              } catch { notify('写入本地题库失败。', true); }
+              finally { setLocalImportBusy(false); }
+            }}>存入题库（{localPasteQs.length}）</button>
+          </section> : null}
           initialSelectedUids={mode && !single ? batchIds : undefined}
           placement={single ? 'editor' : 'workspace'}
           currentQuestion={single ? selectedQuestion : null}
@@ -541,7 +574,7 @@ export function App() {
           defaultAuthor={nickname}
           serverConfig={serverConfig}
           accessCode={accessCode}
-          clientAiConfig={clientAiConfig}
+          clientAiConfig={activeClientAi}
           onAddDrafts={handleAddAiDrafts}
           onApplyLevel={async (snapshot, level) => {
             const current = questions.find((q) => q.uid === snapshot.uid);
@@ -575,7 +608,7 @@ export function App() {
       <header className="topbar bank-topbar">
         <div className="topbar-left">
           <div className="brand">
-            <span className="brand-mark">R</span>
+            <BrandMark />
             <span className="brand-name" title={serverConfig.siteName}>
               {serverConfig.siteName}
             </span>
@@ -619,20 +652,6 @@ export function App() {
             onClose={returnToLibrary} onError={(msg)=>notify(msg,true)} />
         </div>
         <div hidden={importMode!=='text'}>
-          {localPasteQs.length>0 && <div className="ai-surface bank-local-preview">
-            <h2>核对旧版标准文本</h2>
-            <p>本机识别 {localPasteQs.length} 道题，存入时保留原题型和难度，不发送给 AI。</p>
-            <ol>{localPasteQs.map((q)=><li key={q.uid}>{q.content} · 答案：{q.answer}</li>)}</ol>
-            <button type="button" className="btn btn-primary" disabled={localImportBusy} onClick={async ()=>{
-              setLocalImportBusy(true);
-              try {
-                await handleApplyImport(localPasteQs, [], 'keep_local', `已从标准文本导入 ${localPasteQs.length} 道题`);
-                setImportSource('');
-                returnToLibrary();
-              } catch { notify('写入本地题库失败。', true); }
-              finally { setLocalImportBusy(false); }
-            }}>存入题库（{localPasteQs.length}）</button>
-          </div>}
           {aiSurface}
         </div>
       </section> : aiWorkspace ? aiSurface : <>
@@ -686,7 +705,15 @@ export function App() {
           mediaMetas={mediaMetas}
           mediaUrls={mediaUrls}
           aiAvailable={aiAvailable}
+          aiDestination={aiDestination}
           onChange={(next) => void handleUpdateQuestion(next)}
+          onApplyReviewedStem={async (snapshot,content) => {
+            const updated=await replaceQuestionStem(snapshot,content,nickname.trim());
+            if(!updated) return false;
+            setQuestions(prev=>prev.map(q=>q.uid===updated.uid && JSON.stringify(q)===JSON.stringify(snapshot)?updated:q));
+            setDirty(true);
+            return true;
+          }}
           onSaveMedia={handleSaveMedia}
           onDuplicate={() => void handleDuplicate()}
           onDelete={() => void handleDelete()}
@@ -695,7 +722,11 @@ export function App() {
           aiPanel={modal?.kind === 'ai' && modal.single ? aiSurface : null}
           requestDistractors={aiAvailable ? (item, blockedSlots) => callAiGenerate(
             {task:'suggest_distractors', params:{items:[item], blockedSlots}},
-            {accessCode, clientAiConfig:serverConfig.allowClientAiConfig || OFFLINE_BUILD ? clientAiConfig : null, preferClientDirect:OFFLINE_BUILD},
+            {accessCode, clientAiConfig:activeClientAi, preferClientDirect:OFFLINE_BUILD},
+          ) : undefined}
+          requestAuthoringAid={aiAvailable ? (task, item, source) => callAiGenerate(
+            {task, params:{items:[item], ...(source ? {source} : {})}},
+            {accessCode, clientAiConfig:activeClientAi, preferClientDirect:OFFLINE_BUILD},
           ) : undefined}
           onError={(msg) => notify(msg, true)}
         />

@@ -87,7 +87,7 @@ export async function callAiGenerate(
   const payload: AiGenerateRequest = {
     task: request.task,
     params: aiInput(request),
-    ...(options.clientAiConfig?.endpoint?.trim()
+    ...(options.clientAiConfig?.endpoint?.trim() && options.clientAiConfig.model?.trim()
       ? { clientConfig: options.clientAiConfig }
       : {}),
   };
@@ -98,7 +98,9 @@ export async function callAiGenerate(
     if (!cfg || !cfg.endpoint.trim() || !cfg.model.trim()) {
       throw new Error('离线模式下请先在「设置」中填入自定义 OpenAI-Compatible AI 接口与模型。');
     }
-    const url = new URL(buildDirectEndpoint(cfg.endpoint));
+    let url: URL;
+    try { url = new URL(buildDirectEndpoint(cfg.endpoint)); }
+    catch { throw new Error('AI 接口地址无效，请在设置中核对。'); }
     if (!['http:','https:'].includes(url.protocol) || url.username || url.password) {
       throw new Error('AI 接口必须是无内嵌账号密码的 HTTP(S) 地址。');
     }

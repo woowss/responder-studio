@@ -87,7 +87,7 @@ export interface DuplicateMatch {
   targetPreview: string;
 }
 
-export type AiTaskType = 'format_convert' | 'review' | 'assess_difficulty' | 'suggest_distractors';
+export type AiTaskType = 'format_convert' | 'review' | 'assess_difficulty' | 'suggest_distractors' | 'suggest_clues' | 'polish_stem' | 'review_and_polish';
 
 export interface ClientAiConfig {
   endpoint: string;
@@ -116,19 +116,6 @@ export interface AiGenerateRequest {
   clientConfig?: ClientAiConfig;
 }
 
-export interface AiDraftQuestion {
-  type: QuestionType;
-  level: QuestionLevel;
-  status: 'draft';
-  content: string;
-  answer: string;
-  options?: [string, string, string, string];
-  info?: [string, string, string, string];
-  tags: string[];
-  notes: string;
-  pendingMediaKind?: 'image' | 'audio';
-}
-
 export interface FormatCandidate {
   type: QuestionType | null;
   content: string;
@@ -141,6 +128,9 @@ export interface FormatCandidate {
 }
 
 export type AiGenerateResult =
+  | { task: 'suggest_clues'; suggestions: Array<{slot:number;text:string;evidence:string}> }
+  | { task: 'review_and_polish'; issues: Array<{id:string;severity:'error'|'warning'|'suggestion';field:string;evidence:string;message:string}>; polish:{text:string;flags:Array<{evidence:string;message:string}>}|null }
+  | { task: 'polish_stem'; text:string; flags:Array<{evidence:string;message:string}> }
   | { task: 'suggest_distractors'; suggestions: Array<{slot: number; text: string}> }
   | { task: 'format_convert'; candidates: FormatCandidate[]; unmappedLines: number[] }
   | { task: 'review'; issues: Array<{id: string; severity: 'error' | 'warning' | 'suggestion'; field: string; evidence: string; message: string}> }

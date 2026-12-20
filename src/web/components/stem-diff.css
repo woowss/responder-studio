@@ -1,0 +1,4 @@
+
+.stem-diff-text { white-space: pre-wrap; overflow-wrap: anywhere; padding: .65rem .75rem; border: 1px solid var(--border, #d9dfe5); border-radius: .45rem; margin-bottom: .65rem; line-height: 1.7; }
+.stem-diff del { background: #fff0ef; color: #862926; text-decoration: line-through; }
+.stem-diff ins { background: #edf9ed; color: #215733; text-decoration: underline; }

@@ -1,0 +1,14 @@
+.rich-math-block { display:block; max-width:100%; overflow-x:auto; overflow-y:hidden; }
+.rich-math-block .katex-display { margin:.45em 0; }
+.rich-math-inline { display:inline-block; max-width:100%; overflow-x:auto; overflow-y:hidden; vertical-align:middle; }
+
+.stage-bezel { container-type:inline-size; }
+.stage-body { overscroll-behavior:contain; scrollbar-width:thin; scrollbar-color:#8396b3 #142440; }
+.stage-body:focus-visible { outline:1px solid #93b9fc; outline-offset:-1px; }
+@container (max-width: 445px) {
+  .stage-bezel .stage-screen { padding:6px 8px; }
+  .stage-screen .stage-body { gap:4px; margin:4px 0; }
+  .stage-screen .stage-options-list { gap:3px; }
+  .stage-screen .stage-opt { padding:2px 6px; }
+  .stage-screen .rich-math-block .katex-display { margin:.22em 0; }
+}

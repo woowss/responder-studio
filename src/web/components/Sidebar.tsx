@@ -1,3 +1,5 @@
+import { RichMath } from './RichMath.js';
+import './sidebar.css';
 import { QUESTION_LEVEL_LABELS, QUESTION_TYPE_LABELS } from '../../shared/constants.js';
 import type { QuestionRecord } from '../../shared/types.js';
 
@@ -43,30 +45,34 @@ export function Sidebar({
   onSelect,
   onCreate, onImport, onExport, batchMode, batchIds, recentIds, onBatchToggle, onBatchTask,
 }: SidebarProps) {
+  const extraCount = Number(filters.media !== 'all') + Number(Boolean(filters.tag)) + Number(Boolean(filters.author));
+  const activeCount = Number(filters.type !== 'all') + Number(filters.level !== 'all') + Number(filters.status !== 'all') + extraCount;
   return (
-    <aside className="sidebar">
-      <div className="sidebar-controls">
-        <div className="search-row">
+    <aside className="sidebar bank-sidebar" aria-label="题库">
+      {questions.length > 0 && <div className="sidebar-controls bank-filter-panel">
+        <div className="search-row bank-search">
           <input
             className="input"
             type="search"
-            placeholder="搜索题干 / 答案 / UID…"
+            aria-label="搜索题目"
+            placeholder="搜题干、答案或编号"
             value={filters.keyword}
             onChange={(e) => onFilterChange({ ...filters, keyword: e.target.value })}
           />
-          {questions.length > 0 && <button type="button" className="btn" onClick={onCreate}>新建</button>}
+          {questions.length > 0 && <button type="button" className="btn" aria-label="新建" onClick={onCreate}><span aria-hidden="true">＋ </span>新建</button>}
         </div>
 
-        <div className="filter-grid">
+        <div className="bank-quick-filters" aria-label="常用筛选">
           <select
             className="select"
             aria-label="按题型筛选"
+            data-active={filters.type !== 'all'}
             value={filters.type}
             onChange={(e) =>
               onFilterChange({ ...filters, type: e.target.value as BankFilters['type'] })
             }
           >
-            <option value="all">全部题型</option>
+            <option value="all">题型</option>
             <option value="0">选择题</option>
             <option value="1">填空题</option>
             <option value="2">信息题</option>
@@ -75,34 +81,41 @@ export function Sidebar({
           <select
             className="select"
             aria-label="按难度筛选"
+            data-active={filters.level !== 'all'}
             value={filters.level}
             onChange={(e) =>
               onFilterChange({ ...filters, level: e.target.value as BankFilters['level'] })
             }
           >
-            <option value="all">全部难度</option>
-            <option value="1">易 (1)</option>
-            <option value="2">中 (2)</option>
-            <option value="3">难 (3)</option>
-            <option value="0">未定 (0)</option>
+            <option value="all">难度</option>
+            <option value="1">易</option>
+            <option value="2">中</option>
+            <option value="3">难</option>
+            <option value="0">未定</option>
           </select>
 
           <select
             className="select"
             aria-label="按状态筛选"
+            data-active={filters.status !== 'all'}
             value={filters.status}
             onChange={(e) =>
               onFilterChange({ ...filters, status: e.target.value as BankFilters['status'] })
             }
           >
-            <option value="all">全部状态</option>
-            <option value="ready">仅 ready</option>
-            <option value="draft">仅 draft</option>
+            <option value="all">状态</option>
+            <option value="ready">就绪</option>
+            <option value="draft">草稿</option>
           </select>
 
+        </div>
+        <details className="bank-more-filters">
+          <summary><span>更多筛选{extraCount > 0 && <b aria-label={`${extraCount} 项已选`}>{extraCount}</b>}</span><span className="bank-disclosure" aria-hidden="true">⌄</span></summary>
+          <div className="bank-extra-selects">
           <select
             className="select"
             aria-label="按媒体筛选"
+            data-active={filters.media !== 'all'}
             value={filters.media}
             onChange={(e) =>
               onFilterChange({ ...filters, media: e.target.value as BankFilters['media'] })
@@ -117,6 +130,7 @@ export function Sidebar({
           <select
             className="select"
             aria-label="按标签筛选"
+            data-active={filters.tag !== ''}
             value={filters.tag}
             onChange={(e) => onFilterChange({ ...filters, tag: e.target.value })}
           >
@@ -131,6 +145,7 @@ export function Sidebar({
           <select
             className="select"
             aria-label="按作者筛选"
+            data-active={filters.author !== ''}
             value={filters.author}
             onChange={(e) => onFilterChange({ ...filters, author: e.target.value })}
           >
@@ -141,11 +156,11 @@ export function Sidebar({
               </option>
             ))}
           </select>
-        </div>
-
+          </div>
+        </details>
         <div className="filter-meta">
-          <span>
-            显示 {filtered.length} / {questions.length} 题
+          <span className="bank-match-count" aria-live="polite">
+            <strong>{filtered.length}</strong>{activeCount > 0 ? ` / ${questions.length} 题` : ' 道题'}{activeCount > 0 && <span> · {activeCount} 项筛选</span>}
           </span>
           {(filters.keyword ||
             filters.type !== 'all' ||
@@ -173,9 +188,9 @@ export function Sidebar({
             </button>
           )}
         </div>
-      </div>
+      </div>}
 
-      {questions.length > 0 && <div className="bank-actions">
+      {questions.length > 0 && <div className="bank-actions bank-actions-main">
         <button type="button" className="btn btn-sm btn-primary" onClick={onImport}>导入题目</button>
         <button type="button" className="btn btn-sm" onClick={onExport}>导出</button>
         <button type="button" className="btn btn-sm" aria-pressed={batchMode} onClick={onBatchToggle}>{batchMode?'取消选择':'批量选择'}</button>
@@ -188,10 +203,11 @@ export function Sidebar({
       <div className="question-list" tabIndex={-1} role="listbox" aria-multiselectable={batchMode || undefined} aria-label="题目列表">
         {filtered.length === 0 ? (
           <div className="empty-list">
-            <span>{questions.length === 0 ? '题库还是空的。从一份已有题目开始，或自己新建。' : '没有符合当前筛选条件的题目。'}</span>
+            <span>{questions.length === 0 ? '题库里还没有题目' : '没有符合当前筛选条件的题目。'}</span>
+            {questions.length > 0 && <button type="button" className="btn btn-ghost" onClick={()=>onFilterChange({keyword:'',type:'all',level:'all',status:'all',media:'all',tag:'',author:''})}>查看全部题目</button>}
             {questions.length === 0 && (
               <><button type="button" className="btn btn-primary" onClick={onImport}>导入题目</button>
-              <button type="button" className="btn" onClick={onCreate}>新建题目</button>
+              <button type="button" className="btn" onClick={onCreate}>＋ 新建题目</button>
               </>
             )}
           </div>
@@ -215,7 +231,7 @@ export function Sidebar({
               >
                 <div className="q-item-head">
                   <div className="q-item-badges">{recentIds.includes(q.uid) && <span className="bank-new-badge">刚导入</span>}
-                    <span className={`badge ${q.status}`}>{q.status}</span>
+                    <span className={`badge ${q.status}`}>{q.status === 'ready' ? '就绪' : '草稿'}</span>
                     <span className="badge">{QUESTION_TYPE_LABELS[q.type]}</span>
                     <span className="badge">{QUESTION_LEVEL_LABELS[q.level]}</span>
                     {hasImg && <span className="badge media">图</span>}
@@ -223,7 +239,7 @@ export function Sidebar({
                     {hasErr && <span className="badge error">待修</span>}
                   </div>
                 </div>
-                <div className="q-item-title">{preview}</div>
+                <div className="q-item-title"><RichMath text={preview} compact /></div>
               </button>
             );
           })
