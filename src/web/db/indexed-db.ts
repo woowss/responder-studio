@@ -60,6 +60,27 @@ export async function putQuestion(question: QuestionRecord): Promise<void> {
   await txDone(tx);
 }
 
+export async function replaceQuestionStem(snapshot: QuestionRecord, content: string, editor: string): Promise<QuestionRecord | null> {
+  const db = await openDatabase();
+  const tx = db.transaction(STORE_QUESTIONS, 'readwrite');
+  const store = tx.objectStore(STORE_QUESTIONS);
+  const done = txDone(tx);
+  // Read and write in the same transaction so another tab's edit cannot be overwritten.
+  const result = new Promise<QuestionRecord | null>((resolve, reject) => {
+    const req = store.get(snapshot.uid);
+    req.onsuccess = () => {
+      const current = req.result as QuestionRecord | undefined;
+      if (!current || JSON.stringify(current) !== JSON.stringify(snapshot)) { resolve(null); return; }
+      const updated = {...current,content,updated_by:editor || current.updated_by,updatedAt:new Date().toISOString()};
+      store.put(updated);
+      resolve(updated);
+    };
+    req.onerror = () => reject(req.error);
+  });
+  const [updated] = await Promise.all([result, done]);
+  return updated;
+}
+
 export async function putQuestionsBatch(questions: readonly QuestionRecord[]): Promise<void> {
   if (questions.length === 0) return;
   const db = await openDatabase();

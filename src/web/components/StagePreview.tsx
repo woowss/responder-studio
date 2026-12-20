@@ -1,3 +1,4 @@
+import { RichMath } from './RichMath.js';
 import { useEffect, useRef, useState } from 'react';
 import {
   CHOICE_LETTERS,
@@ -95,12 +96,12 @@ export function StagePreview({ question, mediaUrls, issues }: StagePreviewProps)
             </span>
           </div>
 
-          <div className="stage-body">
+          <div className="stage-body" tabIndex={0} role="region" aria-label="舞台题目内容，可滚动查看完整题目">
             {/* 题干 + 图片（纯图题干居中大图，图文并排） */}
             {(hasStemText || stemImgUrl) && (
               <div className="stage-stem-row">
                 {hasStemText && (
-                  <div className="stage-stem-text">{question.content}</div>
+                  <div className="stage-stem-text"><RichMath text={question.content} /></div>
                 )}
                 {stemImgUrl && (
                   <button
@@ -182,7 +183,7 @@ export function StagePreview({ question, mediaUrls, issues }: StagePreviewProps)
                       )}
                       {optText.trim() && (
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                          {optText}
+                          <RichMath text={optText} />
                         </span>
                       )}
                     </div>
@@ -196,7 +197,7 @@ export function StagePreview({ question, mediaUrls, issues }: StagePreviewProps)
               <div className="stage-info-list">
                 {(question.info ?? ['', '', '', '']).map((clue, idx) => (
                   <div key={idx} className="stage-info-item">
-                    {clue || `（第 ${idx + 1} 条线索待填写）`}
+                    {clue ? <RichMath text={clue} /> : `（第 ${idx + 1} 条线索待填写）`}
                   </div>
                 ))}
               </div>
@@ -208,7 +209,7 @@ export function StagePreview({ question, mediaUrls, issues }: StagePreviewProps)
               {question.tags.length > 0 ? question.tags.join(' / ') : 'Responder 舞台视图'}
             </span>
             {showAnswer ? (
-              <span className="stage-answer-reveal">答案：{question.answer || '（未填）'}</span>
+              <span className="stage-answer-reveal">答案：{question.answer ? <RichMath text={question.answer} compact /> : '（未填）'}</span>
             ) : (
               <span>不展示内部 notes</span>
             )}

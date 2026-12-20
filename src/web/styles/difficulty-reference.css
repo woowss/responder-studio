@@ -1,0 +1,12 @@
+.difficulty-reference { grid-column: 1 / -1; min-width: 0; }
+.difficulty-reference summary { cursor: pointer; padding: 8px 0; font-weight: 600; overflow-wrap: anywhere; }
+.difficulty-reference summary:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+.difficulty-reference .reference-form { display: grid; gap: .7rem; padding: 6px 0; }
+.difficulty-reference .reference-line { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .3rem .5rem; }
+.difficulty-reference .reference-level { display: grid; gap: .4rem; min-width: 0; margin: 0; padding: .5rem 0; border: 0; }
+.difficulty-reference .reference-level legend { padding: 0; font-weight: 600; }
+.difficulty-reference .reference-level textarea { min-height: 3rem; }
+.difficulty-reference .reference-actions { display: flex; align-items: center; justify-content: space-between; gap: .4rem; flex-wrap: wrap; }
+.reference-wrap { position: relative; min-width: 0; }
+.reference-wrap:has(.reference-clear) .difficulty-reference > summary { padding-inline-end: 6em; min-height: 40px; }
+.reference-clear { position: absolute; inset-block-start: 0; inset-inline-end: 0; }

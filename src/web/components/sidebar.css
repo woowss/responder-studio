@@ -1,0 +1,24 @@
+.bank-sidebar .bank-filter-panel{padding:12px 10px 7px;gap:7px}
+.bank-sidebar .bank-search{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px}
+.bank-sidebar .bank-search input{min-width:0}
+.bank-sidebar .bank-quick-filters,.bank-sidebar .bank-extra-selects{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}
+.bank-sidebar .bank-quick-filters select,.bank-sidebar .bank-extra-selects select{min-width:0;width:100%;font-size:12px;padding-inline:7px;border-radius:7px}
+.bank-more-filters summary{display:flex;align-items:center;justify-content:space-between;list-style:none;color:var(--ink-muted);cursor:pointer;font-size:12px;padding-inline:5px;min-height:30px}
+.bank-more-filters summary::-webkit-details-marker{display:none}
+.bank-more-filters summary b{margin-inline-start:6px;padding:2px 5px;border-radius:8px;background:var(--accent-soft);color:var(--accent)}
+.bank-more-filters[open] .bank-disclosure{transform:rotate(180deg)}
+.bank-more-filters summary:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.bank-sidebar .bank-extra-selects{padding:3px 0 6px}
+.bank-sidebar .bank-match-count strong{color:var(--ink);font-weight:700}
+.bank-sidebar .filter-meta{min-height:20px}
+.bank-sidebar .bank-actions-main{padding-top:5px;border-bottom:1px solid var(--border)}
+.bank-sidebar .bank-actions-main .btn{min-width:0}
+@media (max-width:780px){
+ .bank-sidebar .bank-filter-panel{padding:10px 9px 5px;gap:5px}
+ .bank-sidebar .bank-search input,.bank-sidebar .bank-search button,.bank-sidebar .bank-quick-filters select,.bank-sidebar .bank-extra-selects select,.bank-more-filters summary,.bank-sidebar .bank-actions button,.bank-sidebar .empty-list button,.bank-sidebar .filter-meta button{min-height:44px}
+ .bank-sidebar .bank-search input{font-size:16px}
+ .bank-sidebar .bank-actions{gap:5px;padding-block:4px}
+ .bank-sidebar .bank-actions-main .btn{flex:1 1 auto}
+}
+.bank-sidebar select[data-active=true]{border-color:#b8cff4;background:#edf5ff;color:#254a86;font-weight:650}
+@media(max-width:780px){.bank-sidebar .q-item{min-height:44px}}
