@@ -22,6 +22,13 @@ interface SidebarProps {
   onFilterChange: (next: BankFilters) => void;
   onSelect: (uid: string) => void;
   onCreate: () => void;
+  onImport: () => void;
+  onExport: () => void;
+  batchMode: boolean;
+  batchIds: readonly string[];
+  recentIds: readonly string[];
+  onBatchToggle: () => void;
+  onBatchTask: (task: 'review' | 'assess_difficulty') => void;
 }
 
 export function Sidebar({
@@ -34,7 +41,7 @@ export function Sidebar({
   availableAuthors,
   onFilterChange,
   onSelect,
-  onCreate,
+  onCreate, onImport, onExport, batchMode, batchIds, recentIds, onBatchToggle, onBatchTask,
 }: SidebarProps) {
   return (
     <aside className="sidebar">
@@ -47,9 +54,7 @@ export function Sidebar({
             value={filters.keyword}
             onChange={(e) => onFilterChange({ ...filters, keyword: e.target.value })}
           />
-          <button type="button" className="btn btn-primary" onClick={onCreate}>
-            新建
-          </button>
+          {questions.length > 0 && <button type="button" className="btn" onClick={onCreate}>新建</button>}
         </div>
 
         <div className="filter-grid">
@@ -170,14 +175,24 @@ export function Sidebar({
         </div>
       </div>
 
-      <div className="question-list" role="listbox" aria-label="题目列表">
+      {questions.length > 0 && <div className="bank-actions">
+        <button type="button" className="btn btn-sm btn-primary" onClick={onImport}>导入题目</button>
+        <button type="button" className="btn btn-sm" onClick={onExport}>导出</button>
+        <button type="button" className="btn btn-sm" aria-pressed={batchMode} onClick={onBatchToggle}>{batchMode?'取消选择':'批量选择'}</button>
+      </div>}
+      {batchMode && <div className="bank-actions" aria-live="polite">
+        <span>已选 {batchIds.length}/20</span>
+        {batchIds.length > 0 && <><button type="button" className="btn btn-sm" onClick={()=>onBatchTask('review')}>批量审阅</button>
+        <button type="button" className="btn btn-sm" onClick={()=>onBatchTask('assess_difficulty')}>批量标难度</button></>}
+      </div>}
+      <div className="question-list" tabIndex={-1} role="listbox" aria-multiselectable={batchMode || undefined} aria-label="题目列表">
         {filtered.length === 0 ? (
           <div className="empty-list">
-            <span>{questions.length === 0 ? '本地题库为空。新建题目或导入 .zip / .txt 开始出题。' : '没有符合当前筛选条件的题目。'}</span>
+            <span>{questions.length === 0 ? '题库还是空的。从一份已有题目开始，或自己新建。' : '没有符合当前筛选条件的题目。'}</span>
             {questions.length === 0 && (
-              <button type="button" className="btn btn-primary" onClick={onCreate}>
-                新建第一道题
-              </button>
+              <><button type="button" className="btn btn-primary" onClick={onImport}>导入题目</button>
+              <button type="button" className="btn" onClick={onCreate}>新建题目</button>
+              </>
             )}
           </div>
         ) : (
@@ -194,12 +209,12 @@ export function Sidebar({
                 key={q.uid}
                 type="button"
                 role="option"
-                aria-selected={q.uid === selectedUid}
-                className={`q-item ${q.status}${q.uid === selectedUid ? ' selected' : ''}`}
+                aria-selected={batchMode ? batchIds.includes(q.uid) : q.uid === selectedUid}
+                className={`q-item ${q.status}${(batchMode ? batchIds.includes(q.uid) : q.uid === selectedUid) ? ' selected' : ''}`}
                 onClick={() => onSelect(q.uid)}
               >
                 <div className="q-item-head">
-                  <div className="q-item-badges">
+                  <div className="q-item-badges">{recentIds.includes(q.uid) && <span className="bank-new-badge">刚导入</span>}
                     <span className={`badge ${q.status}`}>{q.status}</span>
                     <span className="badge">{QUESTION_TYPE_LABELS[q.type]}</span>
                     <span className="badge">{QUESTION_LEVEL_LABELS[q.level]}</span>

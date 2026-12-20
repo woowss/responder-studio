@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import {
   CHOICE_LETTERS,
   MAX_ANSWER_BYTES,
@@ -10,7 +10,8 @@ import {
   utf8ByteLength,
 } from '../../shared/constants.js';
 import type {
-  AiTaskType,
+  AiGenerateResult,
+  AiItem,
   QuestionLevel,
   QuestionRecord,
   QuestionType,
@@ -25,12 +26,14 @@ interface EditorPanelProps {
   mediaMetas: ReadonlyMap<string, StoredMediaMeta>;
   mediaUrls: ReadonlyMap<string, string>;
   aiAvailable: boolean;
+  aiPanel?: ReactNode;
+  requestDistractors?: (item: AiItem, blockedSlots: number[]) => Promise<AiGenerateResult>;
   onChange: (next: QuestionRecord) => void;
   onSaveMedia: (outcome: IngestedMediaOutcome) => Promise<void>;
   onDuplicate: () => void;
   onDelete: () => void;
   onCreate: () => void;
-  onOpenAiTask: (task: AiTaskType) => void;
+  onOpenAiTask: (task: 'review' | 'assess_difficulty') => void;
   onError: (msg: string) => void;
 }
 
@@ -39,6 +42,8 @@ export function EditorPanel({
   mediaMetas,
   mediaUrls,
   aiAvailable,
+  aiPanel,
+  requestDistractors,
   onChange,
   onSaveMedia,
   onDuplicate,
@@ -47,6 +52,8 @@ export function EditorPanel({
   onOpenAiTask,
   onError,
 }: EditorPanelProps) {
+  const latestQuestion = useRef(question);
+  latestQuestion.current = question;
   const [tagDraft, setTagDraft] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -203,6 +210,8 @@ export function EditorPanel({
           />
         </div>
 
+        {aiPanel}
+
         {/* 题干媒体 */}
         <div className="field">
           <span className="field-label">题干图片 / 音频</span>
@@ -322,6 +331,10 @@ export function EditorPanel({
           </div>
         )}
 
+        {question.type===0 && aiAvailable && requestDistractors && (
+          <DistractorPanel key={question.uid} question={question} request={requestDistractors}
+            getCurrent={()=>latestQuestion.current} onChange={onChange} />
+        )}
         {/* 信息题 4 条线索 */}
         {question.type === 2 && (
           <div className="field">
@@ -475,4 +488,67 @@ export function EditorPanel({
       </div>
     </main>
   );
+}
+
+function DistractorPanel({question,request,getCurrent,onChange}:{
+  question:QuestionRecord;
+  request:(item:AiItem,blockedSlots:number[])=>Promise<AiGenerateResult>;
+  getCurrent:()=>QuestionRecord|null;
+  onChange:(q:QuestionRecord)=>void;
+}){
+  const [opened,setOpened]=useState(false);
+  const [confirmed,setConfirmed]=useState('');
+  const [busy,setBusy]=useState(false);
+  const [message,setMessage]=useState('');
+  const [state,setState]=useState<{snapshot:string; suggestions:Array<{slot:number;text:string}>}|null>(null);
+  const [picked,setPicked]=useState<number[]>([]);
+  const snapshot=JSON.stringify(question);
+  const answer=question.answer.trim().toUpperCase();
+  const opts=question.options ?? ['', '', '', ''];
+  const blockedSlots=CHOICE_LETTERS.flatMap((_,i)=>question.option_images?.[i]?[i]:[]);
+  const eligible=/^[A-D]$/.test(answer) && question.content.trim() && opts['ABCD'.indexOf(answer)]?.trim() &&
+    opts.some((v,i)=>!v.trim()&&!blockedSlots.includes(i));
+  async function suggest(){
+    if(!eligible || confirmed!==snapshot)return;
+    setBusy(true);setMessage('');setPicked([]);setState(null);
+    try{
+      const result=await request({id:'1',type:0,content:question.content,answer,options:[...opts]},blockedSlots);
+      if(JSON.stringify(getCurrent())!==snapshot){setMessage('原题有变动，请重新获取建议。');return;}
+      if(result.task!=='suggest_distractors')throw new Error('接口没有返回干扰项建议。');
+      setState({snapshot,suggestions:result.suggestions});
+      if(!result.suggestions.length)setMessage('这次没有合适的建议，可手动填写。');
+    }catch(e){setMessage(e instanceof Error?e.message:'获取建议失败。');}
+    finally{setBusy(false);}
+  }
+  function apply(){
+    const q=getCurrent();
+    if(!q||!state||JSON.stringify(q)!==state.snapshot){setMessage('原题有变动，请重新获取建议。');return;}
+    const options:[string,string,string,string]=[...opts];
+    for(const choice of state.suggestions){
+      if(picked.includes(choice.slot)&&choice.slot!== 'ABCD'.indexOf(answer) && !options[choice.slot]?.trim() && !q.option_images?.[choice.slot]){
+        options[choice.slot]=choice.text;
+      }
+    }
+    onChange({...q,options});
+    setState(null);setPicked([]);setMessage('已填入所选选项，请核对是否可能成为另一个正确答案。');
+  }
+  return <section className="ai-result-card field" aria-label="补充干扰项">
+    <button type="button" className="btn btn-sm" aria-expanded={opened}
+      onClick={()=>setOpened(!opened)}>AI 补干扰项</button>
+    {opened&&<>
+      <div className="ai-small">先写好题干和正确选项。只给空白且没有配图的错误选项提建议，不改原题、不自动写入。</div>
+      {!eligible&&<p className="ai-small">请填写题干和正确选项文字，并至少留一个空白且没有配图的错误选项。</p>}
+      {eligible&&<><label><input type="checkbox" disabled={busy} checked={confirmed===snapshot} onChange={e=>setConfirmed(e.target.checked?snapshot:'')}/> 我确认 {answer} 是正确选项</label>
+        <button type="button" className="btn btn-sm" disabled={busy||confirmed!==snapshot} onClick={()=>void suggest()}>{busy?'正在获取…':'获取干扰项建议'}</button>
+        <span className="ai-small">只发送本题题干、选项和答案字母，不发送图片。</span></>}
+      {state&&state.snapshot!==snapshot&&<p role="status">原题有变动，需要重新获取建议。</p>}
+      {state&&state.snapshot===snapshot&&state.suggestions.length>0&&<>
+        {state.suggestions.map(v=><label key={v.slot}><input type="checkbox" checked={picked.includes(v.slot)}
+          onChange={e=>setPicked(old=>e.target.checked?[...old,v.slot]:old.filter(i=>i!==v.slot))}/>
+          {CHOICE_LETTERS[v.slot]}：{v.text}</label>)}
+        <button type="button" className="btn btn-sm btn-primary" disabled={!picked.length||busy} onClick={apply}>填入勾选的选项</button>
+      </>}
+      {message&&<div role="status">{message}</div>}
+    </>}
+  </section>;
 }

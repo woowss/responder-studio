@@ -8,6 +8,24 @@ import { aiInput, validateAiTaskResponse } from '../src/shared/ai-schema.js';
 import { redactSecrets } from '../src/shared/redact.js';
 
 describe('AI schema validation & secret redaction', () => {
+  it('allows suggestions only for eligible blank distractors and rejects authored, duplicate, or media slots', () => {
+    const q = {id:'1',type:0 as const,content:'角度是多少？',answer:'B',options:['90°','180°','','']};
+    const req = {task:'suggest_distractors' as const,params:{items:[q],blockedSlots:[3]}};
+    const result = (suggestions:unknown[]) => validateAiTaskResponse(req,JSON.stringify({suggestions}));
+    expect(result([{slot:2,text:'270°'}])).toMatchObject({task:'suggest_distractors',suggestions:[{slot:2,text:'270°'}]});
+    expect(result([])).toMatchObject({suggestions:[]});
+    for (const suggestions of [
+      [{slot:0,text:'70°'}],[{slot:1,text:'70°'}],[{slot:3,text:'70°'}],[{slot:4,text:'70°'}],
+      [{slot:2,text:'９０°'}],[{slot:2,text:'70°'},{slot:2,text:'60°'}],[{slot:2,text:'one\ntwo'}],
+    ]) expect(()=>result(suggestions)).toThrow();
+    for (const changed of [{answer:'B / D'},{content:' '},{options:['90°','','','']},{type:1 as const}]) {
+      expect(()=>aiInput({...req,params:{...req.params,items:[{...q,...changed}]}})).toThrow();
+    }
+    const full = validateAiTaskResponse({...req,params:{items:[q]}},JSON.stringify({suggestions:[{slot:2,text:'270°'},{slot:3,text:'360°'}]}));
+    expect(full).toMatchObject({suggestions:[{slot:2},{slot:3}]});
+    expect(()=>validateAiTaskResponse({...req,params:{items:[q]}},JSON.stringify({suggestions:[{slot:2,text:'270°'},{slot:3,text:'２７０°'}]}))).toThrow();
+  });
+
   it('copies only source text and refuses inferred answers and fabricated text', () => {
     const req = {task:'format_convert' as const,params:{source:'单位是？\nA. 欧姆\n答案：A'}};
     const question = {type:0,content:[[1,'单位是？']],options:[[[2,'欧姆']],null,null,null],answer:[[3,'A']]};

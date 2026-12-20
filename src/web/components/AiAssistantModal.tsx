@@ -6,7 +6,12 @@ import { generateUuidV4 } from '../../shared/uuid.js';
 import { callAiGenerate, OFFLINE_BUILD } from '../api/ai-client.js';
 
 interface Props {
-  initialTask: AiTaskType;
+  initialTask: Exclude<AiTaskType, 'suggest_distractors'>;
+  scope?: 'paste' | 'batch';
+  initialSelectedUids?: readonly string[];
+  initialSource?: string;
+  onSourceChange?: (source:string)=>void;
+  placement: 'editor' | 'workspace';
   currentQuestion: QuestionRecord | null;
   allQuestions: readonly QuestionRecord[];
   defaultAuthor: string;
@@ -61,15 +66,18 @@ function inspectQuestion(q: QuestionRecord): Array<{ field: string; message: str
 }
 
 export function AiAssistantModal(p: Props) {
-  const [task, setTask] = useState<AiTaskType>(p.initialTask);
-  const [source, setSource] = useState('');
+  const inline = p.placement === 'editor';
+  const [task, setTask] = useState(p.initialTask);
+  const [source, setSource] = useState(p.initialSource ?? '');
+  function updateSource(value:string){setSource(value);p.onSourceChange?.(value);}
   const [audience, setAudience] = useState('');
   const [anchors, setAnchors] = useState<string[]>(Array.from({length: 9}, () => ''));
-  const [selected, setSelected] = useState<string[]>(p.currentQuestion ? [p.currentQuestion.uid] : []);
+  const [selected, setSelected] = useState<string[]>(p.currentQuestion ? [p.currentQuestion.uid] : [...(p.initialSelectedUids??[])]);
   const [picked, setPicked] = useState<number[]>([]);
   const [applied, setApplied] = useState<string[]>([]);
   const [focused, setFocused] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
   const [result, setResult] = useState<AiGenerateResult | null>(null);
   const [sent, setSent] = useState<readonly QuestionRecord[]>([]);
 
@@ -81,9 +89,12 @@ export function AiAssistantModal(p: Props) {
   const destination = byok ? (() => {
     try { return new URL(p.clientAiConfig!.endpoint).host; }
     catch { return '设置中的自定义接口（请核对地址）'; }
-  })() : '站点管理员配置的 AI 服务（具体域名由站点管理）';
+  })() : '站点配置的 AI 服务';
   const choices = p.currentQuestion ? [p.currentQuestion] : p.allQuestions;
   const chosen = choices.filter((q) => selected.includes(q.uid));
+  const readyToImport = result?.task === 'format_convert'
+    ? result.candidates.flatMap((q,i)=>q.type!==null && !q.missingFields.length ? [i] : [])
+    : [];
   const sourceLines = source.split(/\r\n|\n|\r/);
   const oversizedSource = sourceLines.length > 400 || new TextEncoder().encode(source).length > sourceLimit;
   const byResultId = (id: string) => sent[Number(id) - 1];
@@ -95,6 +106,7 @@ export function AiAssistantModal(p: Props) {
 
   function resetResult() {
     setResult(null);
+    setError('');
     setPicked([]);
     setApplied([]);
     setFocused(null);
@@ -125,7 +137,7 @@ export function AiAssistantModal(p: Props) {
         preferClientDirect: OFFLINE_BUILD,
       }));
     } catch (err) {
-      p.onError(err instanceof Error ? err.message : 'AI 处理失败。');
+      setError(err instanceof Error ? err.message : '这次没处理成功，请重试。');
     } finally {
       setBusy(false);
     }
@@ -171,35 +183,41 @@ export function AiAssistantModal(p: Props) {
   }
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="AI 助手" onClick={() => !busy && p.onClose()}>
-      <div className="modal-card wide" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <h2>AI 助手</h2>
-          <button type="button" className="btn btn-sm btn-ghost" disabled={busy} onClick={p.onClose}>关闭</button>
-        </div>
-        <div className="modal-body">
-          <div className="inline-alert info">AI 只整理原文、指出疑点和建议难度，不代写题目。</div>
+    <section className={`ai-workspace ai-workspace--${p.placement}`} aria-label="AI 助手">
+      <div className="ai-surface">
+        {p.scope!=='paste' && <header className="ai-surface-head">
+          <div>
+            <span className="ai-eyebrow"><span aria-hidden="true">✦</span> {inline ? '本题工具' : '题库工具'}</span>
+            <h2>{inline ? (task === 'review' ? 'AI 审题' : '难度校准') : 'AI 助手'}</h2>
+            {!inline && <p>整理已有题目，检查问题，校准难度。不代写题目。</p>}
+          </div>
+          <button type="button" className="btn btn-sm btn-ghost" disabled={busy} onClick={p.onClose}>{inline ? '收起' : '返回题库'}</button>
+        </header>}
+        <div className="ai-surface-body">
           {!canCall && <div className="inline-alert warn">
             当前未配置 AI。手工出题和导入导出不受影响。
             <button type="button" className="btn btn-sm" onClick={p.onOpenSettings}>打开设置</button>
           </div>}
-          <div role="group" aria-label="AI 功能" style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-            {(Object.keys(labels) as AiTaskType[]).map((t) => (
+          {p.scope!=='paste' && <div role="group" aria-label="AI 功能" className="ai-tool-switch">
+            {(Object.keys(labels) as (keyof typeof labels)[]).filter((t) => (!inline && p.scope!=='batch') || t !== 'format_convert').map((t) => (
               <button key={t} type="button" className={`btn btn-sm${task === t ? ' btn-primary' : ''}`}
                 disabled={busy} aria-pressed={task === t} onClick={() => { setTask(t); resetResult(); }}>{labels[t]}</button>
             ))}
-          </div>
+          </div>}
+          {task === 'format_convert' && !inline && <ol className="ai-flow-steps" aria-label="导入步骤">
+            <li aria-current={!result ? 'step' : undefined}><span>1</span>粘贴题目</li><li aria-current={result?.task==='format_convert' && !picked.length ? 'step' : undefined}><span>2</span>核对结果</li><li aria-current={picked.length ? 'step' : undefined}><span>3</span>存成草稿</li>
+          </ol>}
           {task === 'format_convert' ? (
-            <label className="field">
-              <span className="field-label">粘贴已写好的题目</span>
+            <div className="field">
+              <div className="field-head"><label className="field-label" htmlFor="ai-source-text">粘贴题目原文</label></div>
               {oversizedSource && <span role="alert">原文超过 400 行或 16 KB，请分批整理。</span>}
-              <textarea className="textarea" rows={7} disabled={busy} value={source} maxLength={sourceLimit}
+              <textarea id="ai-source-text" className="textarea" rows={7} disabled={busy} value={source} maxLength={sourceLimit}
                 placeholder="保留原编号、选项和明确标注的答案。AI 不会补写缺失内容。"
-                onChange={(e) => { setSource(e.target.value); resetResult(); }} />
-            </label>
+                onChange={(e) => { updateSource(e.target.value); resetResult(); }} />
+            </div>
           ) : (
             <>
-              <fieldset disabled={busy} className="field">
+              <fieldset disabled={busy} className="field ai-question-picker" hidden={inline}>
                 <legend>选择要发送的题目（{chosen.length}/{batchLimit}）</legend>
                 <div style={{ maxHeight: '14rem', overflow: 'auto', overflowWrap: 'anywhere' }}>
                   {!choices.length && <p>题库中没有可选题目。</p>}
@@ -214,14 +232,15 @@ export function AiAssistantModal(p: Props) {
                 </div>
               </fieldset>
               {task === 'assess_difficulty' && <>
-                <label className="field">
-                  <span className="field-label">参赛对象和作答条件</span>
-                  <input className="input" value={audience} disabled={busy} maxLength={200}
+                <div className="field">
+                  <label className="field-label" htmlFor="ai-audience">按什么比赛标准评估？</label>
+                  <span className="ai-audience-shortcuts"><button type="button" className="btn btn-sm" disabled={busy} onClick={()=>{setAudience('高中组，限时 30 秒，不查资料');resetResult();}}>高中组 · 限时作答</button></span>
+                  <input id="ai-audience" className="input" value={audience} disabled={busy} maxLength={200}
                     placeholder="例如：高中组，限时 30 秒，不查资料"
                     onChange={(e) => { setAudience(e.target.value); resetResult(); }} />
-                </label>
+                </div>
                 <details>
-                  <summary>可选：添加人工确认的难度参照（也会发送）</summary>
+                  <summary>高级：用已定级题目作参考</summary>
                   <p className="muted">建议每档提供 2–3 道不同的已确认参照题。可以少填；参照不全的档次按通用标准评估。</p>
                   {([1, 2, 3] as const).map((level) => {
                     const offset = (level - 1) * 3;
@@ -241,12 +260,15 @@ export function AiAssistantModal(p: Props) {
               </>}
             </>
           )}
-          <div className="inline-alert info" style={{ overflowWrap: 'anywhere' }}>
-            将发送至 {destination}：{task === 'format_convert' ? '上方粘贴的原文' : `选中的 ${chosen.length} 道题及已填写的评估条件`}。不发送附件或整个题库。
+          <div className="ai-send-note">
+            {inline ? <>只发送本题文字{task === 'assess_difficulty' ? '和已填写的评估条件' : ''}至 {destination}，不发送附件。</> : <>将发送至 {destination}：{task === 'format_convert' ? '上方粘贴的原文' : `选中的 ${chosen.length} 道题及已填写的评估条件`}。不发送附件或整个题库。</>}
           </div>
 
+          {error && <div className="inline-alert err" role="alert">{error}</div>}
           {result?.task === 'format_convert' && <section aria-label="格式整理结果">
-            <h3>核对原文和提取结果</h3>
+            <div className="ai-results-head"><div><h3>核对原文和提取结果</h3><p className="ai-small">可导入 {readyToImport.length} 道 · 待补 {result.candidates.length-readyToImport.length} 道</p></div>
+              {readyToImport.some(i=>!dup[i] && !picked.includes(i)) && <button type="button" className="btn btn-sm" disabled={busy} onClick={()=>setPicked([...new Set([...picked,...readyToImport.filter(i=>!dup[i])])])}>选中无重复的完整题</button>}
+            </div>
             {!result.candidates.length && <p>没有可识别的题目，请核对原文标记。</p>}
             {result.unmappedLines.length > 0 && <details open>
               <summary>有 {result.unmappedLines.length} 行未识别，不会自动导入</summary>
@@ -254,7 +276,7 @@ export function AiAssistantModal(p: Props) {
             </details>}
             {result.candidates.map((q, i) => {
               const missing = q.type === null || q.missingFields.length > 0;
-              return <div className="field" key={i} style={{ borderBottom: '1px solid var(--border, #ccc)', padding: '0.75rem 0', overflowWrap: 'anywhere' }}>
+              return <div className="field ai-result-card" key={i}>
                 <label>
                   <input type="checkbox" disabled={busy || missing} checked={picked.includes(i)}
                     onChange={(e) => { setPicked((prev) => e.target.checked ? [...prev, i] : prev.filter((x) => x !== i)); }} />
@@ -262,12 +284,12 @@ export function AiAssistantModal(p: Props) {
                 </label>
                 {missing && <div className="inline-alert warn">待补：{q.missingFields.map((f) => fields[f] ?? f).join('、') || '题型'}。在上方粘贴框补齐原文中缺少的字段，再点「发送并粘贴转格式」重新核对。</div>}
                 {dup[i] && <div className="inline-alert warn">可能重复（{Math.round(dup[i].similarity * 100)}%）：{dup[i].targetPreview}。核对后仍可勾选。</div>}
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
-                  <div style={{ flex: '1 1 14rem', minWidth: 0 }}>
+                <div className="ai-compare">
+                  <div className="ai-compare-source">
                     <strong>原文</strong>
                     <pre style={{ whiteSpace: 'pre-wrap', margin: '4px 0' }}>{q.sourceLines.map((line) => `${line}  ${sourceLines[line - 1] ?? ''}`).join('\n')}</pre>
                   </div>
-                  <div style={{ flex: '1 1 14rem', minWidth: 0, whiteSpace: 'pre-wrap' }}>
+                  <div className="ai-compare-extract">
                     <strong>提取结果</strong>
                     <div>{q.content || '题干未识别'}</div>
                     {q.options.map((text, idx) => <div key={idx}>{String.fromCharCode(65 + idx)}. {text || '未识别'}</div>)}
@@ -280,15 +302,15 @@ export function AiAssistantModal(p: Props) {
             })}
           </section>}
           {task === 'review' && chosen.length > 0 && <section aria-label="本地结构检查">
-            <h3>本地结构检查</h3>
-            <p>选题后自动检查，不发送给 AI。</p>
-            {chosen.every((q) => !inspectQuestion(q).length) && <p>未发现必填项、选项或答案格式错误。</p>}
+            {chosen.every((q) => !inspectQuestion(q).length) ?
+              <p className="ai-local-pass"><span aria-hidden="true">✓</span> 本地格式检查通过</p> :
+              <><h3>本地结构检查</h3><p className="ai-small">本机自动检查，不发送给 AI。</p></>}
             {chosen.flatMap((q, index) => inspectQuestion(q).map((issue) =>
               <div key={`${q.uid}-${issue.field}-${issue.message}`} className="field">
                 <strong>错误 · 第 {index + 1} 题</strong>
                 <div>{issue.message}</div>
                 <button type="button" className="btn btn-sm" disabled={busy}
-                  onClick={() => p.onJumpToField(q.uid, issue.field)}>去编辑此处（关闭审阅）</button>
+                  onClick={() => p.onJumpToField(q.uid, issue.field)}>{inline ? '定位到字段' : '打开这道题'}</button>
               </div>,
             ))}
           </section>}
@@ -297,17 +319,17 @@ export function AiAssistantModal(p: Props) {
             {!result.issues.length && <p>本次未发现可指出的问题，不等同于事实已核实。</p>}
             {[...result.issues].sort((a, b) =>
               Object.keys(severityNames).indexOf(a.severity) - Object.keys(severityNames).indexOf(b.severity))
-              .map((issue, i) => <div key={i} className="field">
-                <button type="button" className="btn btn-sm" aria-expanded={focused === String(i)}
+              .map((issue, i) => <div key={i} className="field ai-result-card">
+                <button type="button" className={`ai-issue ai-issue--${issue.severity}`} aria-expanded={focused === String(i)}
                   onClick={() => setFocused((old) => old === String(i) ? null : String(i))}>
-                  {severityNames[issue.severity]} · 第 {issue.id} 题 · {fields[issue.field] ?? (issue.field.startsWith('options.') ? `选项 ${String.fromCharCode(65 + Number(issue.field.slice(8)))}` : issue.field.startsWith('info.') ? `线索 ${Number(issue.field.slice(5)) + 1}` : issue.field)}
+                  {severityNames[issue.severity]}{!inline && ` · 第 ${issue.id} 题`} · {fields[issue.field] ?? (issue.field.startsWith('options.') ? `选项 ${String.fromCharCode(65 + Number(issue.field.slice(8)))}` : issue.field.startsWith('info.') ? `线索 ${Number(issue.field.slice(5)) + 1}` : issue.field)}
                 </button>
                 <div>{issue.message}</div>
-                <div>原文证据：{issue.evidence}</div>
+                <blockquote className="ai-evidence">{issue.evidence}</blockquote>
                 {focused === String(i) && <div>
-                  <div>题干：{byResultId(issue.id)?.content || '无文本题干'}</div>
+                  {!inline && <div>题干：{byResultId(issue.id)?.content || '无文本题干'}</div>}
                   {byResultId(issue.id) && <button className="btn btn-sm" type="button" disabled={busy}
-                    onClick={() => p.onJumpToField(byResultId(issue.id).uid, issue.field)}>去编辑此处（关闭审阅）</button>}
+                    onClick={() => p.onJumpToField(byResultId(issue.id).uid, issue.field)}>{inline ? '定位到字段' : '打开这道题'}</button>}
                 </div>}
               </div>)}
           </section>}
@@ -317,9 +339,9 @@ export function AiAssistantModal(p: Props) {
               const q = byResultId(rating.id);
               const stale = q ? !sameQuestion(p.allQuestions.find((current) => current.uid === q.uid), q) : true;
               const level = rating.level;
-              return <div key={rating.id} className="field">
-                <strong>第 {rating.id} 题 · {q?.content.slice(0, 80) || '无文本题干'}</strong>
-                <div>{q && QUESTION_LEVEL_LABELS[q.level]} → {level === null ? '待人工' : QUESTION_LEVEL_LABELS[level]}</div>
+              return <div key={rating.id} className="field ai-result-card">
+                {!inline && <strong>第 {rating.id} 题 · {q?.content.slice(0, 80) || '无文本题干'}</strong>}
+                <div className="ai-difficulty-level"><span>{q && QUESTION_LEVEL_LABELS[q.level]}</span><span aria-hidden="true">→</span><strong>{level === null ? '待人工' : QUESTION_LEVEL_LABELS[level]}</strong></div>
                 <div>{rating.reason}</div>
                 {applied.includes(rating.id) ? <span>已采纳</span> :
                   stale ? <span>题目已更新，请重新评估</span> :
@@ -329,17 +351,17 @@ export function AiAssistantModal(p: Props) {
             })}
           </section>}
         </div>
-        <div className="modal-footer">
-          <button type="button" className="btn" onClick={() => void run()}
+        <div className="ai-surface-actions">
+          <button type="button" className={`btn ${result ? '' : 'btn-primary'}`} onClick={() => void run()}
             disabled={busy || !canCall || (task === 'format_convert' ? !source.trim() || oversizedSource : !chosen.length) ||
               (task === 'assess_difficulty' && !audience.trim())}>
-            {busy ? '处理中…' : `发送并${labels[task]}`}
+            {busy ? '处理中…' : result ? '重新处理' : task === 'format_convert' ? '整理题目' : task === 'review' ? '开始审阅' : '评估难度'}
           </button>
           {task === 'format_convert' && result?.task === 'format_convert' &&
             <button type="button" className="btn btn-primary" disabled={busy || !picked.length}
-              onClick={() => void importDrafts()}>导入选中的草稿（{picked.length}）</button>}
+              onClick={() => void importDrafts()}>存成草稿（{picked.length}）</button>}
         </div>
       </div>
-    </div>
+    </section>
   );
 }

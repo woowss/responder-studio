@@ -1,3 +1,4 @@
+import { parseLegacyTxt } from '../shared/legacy-txt.js';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AiTaskType,
@@ -13,6 +14,7 @@ import {
   validateQuestionForExport,
 } from '../shared/validate.js';
 import {
+  callAiGenerate,
   fetchPublicServerConfig,
   OFFLINE_BUILD,
   verifySiteAccessCode,
@@ -92,7 +94,7 @@ export function App() {
 
   const [selectedUid, setSelectedUid] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
-  const [mobileTab, setMobileTab] = useState<'list' | 'edit' | 'preview'>('edit');
+  const [mobileTab, setMobileTab] = useState<'list' | 'edit' | 'preview'>('list');
 
   const [filters, setFilters] = useState<BankFilters>({
     keyword: '',
@@ -109,13 +111,14 @@ export function App() {
     | { kind: 'export' }
     | { kind: 'import' }
     | { kind: 'settings' }
-    | { kind: 'ai'; task: AiTaskType; single?: boolean }
+    | { kind: 'ai'; task: Exclude<AiTaskType, 'suggest_distractors'>; single?: boolean }
   >(null);
-
-  const [showOnboardingNick, setShowOnboardingNick] = useState(
-    () => !localStorage.getItem(LS_NICKNAME),
-  );
-  const [nickDraft, setNickDraft] = useState('');
+  const [importSource, setImportSource] = useState('');
+  const [importMode, setImportMode] = useState<'file' | 'text'>('file');
+  const [localImportBusy, setLocalImportBusy] = useState(false);
+  const [batchIds, setBatchIds] = useState<string[]>([]);
+  const [isBatch, setIsBatch] = useState(false);
+  const [highlight, setHighlight] = useState<string[]>([]);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastIdRef = useRef(1);
@@ -127,6 +130,12 @@ export function App() {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3600);
   }, []);
+
+  const localPasteQs = useMemo(() => {
+    if (importSource.length > 16000 || !/^\s*[123]\s+[012]\s*$/m.test(importSource)) return [];
+    const parsed = parseLegacyTxt(importSource, nickname);
+    return parsed.errors.length ? [] : parsed.questions;
+  }, [importSource, nickname]);
 
   // 启动加载 IndexedDB 与服务端公开配置
   useEffect(() => {
@@ -423,6 +432,9 @@ export function App() {
       setSelectedUid(freshQs[0].uid);
     }
     setDirty(strategy !== 'replace_all');
+    if (importedQs.length) setFilters({keyword: '', type: 'all', level: 'all', status: 'all', media: 'all', tag: '', author: ''});
+    setHighlight(importedQs.map((q) => q.uid));
+    setMobileTab('list');
     notify(summaryLabel);
   }
 
@@ -431,6 +443,10 @@ export function App() {
     setQuestions((prev) => [...records, ...prev]);
     if (records[0]) setSelectedUid(records[0].uid);
     setDirty(true);
+    if (records.length) setFilters({keyword: '', type: 'all', level: 'all', status: 'all', media: 'all', tag: '', author: ''});
+    setHighlight(records.map((q) => q.uid));
+    setImportSource('');
+    setMobileTab('list');
     notify(`已将 ${records.length} 道 整理后的草稿（draft）加入本地题库，请人工核对后再切为 ready。`);
   }
 
@@ -498,203 +514,29 @@ export function App() {
     );
   }
 
-  return (
-    <div className="studio-shell">
-      <header className="topbar">
-        <div className="topbar-left">
-          <div className="brand">
-            <span className="brand-mark">R</span>
-            <span className="brand-name" title={serverConfig.siteName}>
-              {serverConfig.siteName}
-            </span>
-          </div>
-          <span className={`status-pill ${dirty ? 'dirty' : 'saved'}`}>
-            {dirty ? '有未导出改动' : '已同步至本地'}
-          </span>
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost topbar-author"
-            title="点击修改出题人昵称"
-            onClick={() => setModal({ kind: 'settings' })}
-          >
-            <span>出题人：{nickname || '匿名'}</span>
-          </button>
-        </div>
-
-        <div className="topbar-right">
-          <button
-            type="button"
-            className="btn"
-            aria-label="导入 .zip / .txt"
-            onClick={() => setModal({ kind: 'import' })}
-          >
-            <span>
-              导入<span className="topbar-detail"> .zip / .txt</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            className="btn"
-            aria-label={aiAvailable ? 'AI 助手' : 'AI 助手（未配置）'}
-            title={aiAvailable ? undefined : 'AI 助手未配置'}
-            onClick={() => setModal({ kind: 'ai', task: 'format_convert' })}
-          >
-            <span>
-              AI 助手{!aiAvailable && <span className="topbar-ai-status">（未配置）</span>}
-            </span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            aria-label={`导出 .zip (${questions.length})`}
-            onClick={() => setModal({ kind: 'export' })}
-          >
-            <span>
-              导出<span className="topbar-detail"> .zip</span> ({questions.length})
-            </span>
-          </button>
-          <button type="button" className="btn" onClick={() => setModal({ kind: 'settings' })}>
-            设置
-          </button>
-        </div>
-      </header>
-
-      <div className="mobile-tabs" role="tablist">
-        {(
-          [
-            ['list', `题库 (${filteredQuestions.length})`],
-            ['edit', '编辑题目'],
-            ['preview', '16:9 预览'],
-          ] as const
-        ).map(([key, label]) => (
-          <button
-            key={key}
-            type="button"
-            role="tab"
-            aria-selected={mobileTab === key}
-            className={`mobile-tab${mobileTab === key ? ' active' : ''}`}
-            onClick={() => setMobileTab(key)}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-
-      <div className="workbench" data-tab={mobileTab}>
-        <Sidebar
-          questions={questions}
-          filtered={filteredQuestions}
-          selectedUid={selectedUid}
-          errorUids={validationByUid.errSet}
-          filters={filters}
-          availableTags={availableTags}
-          availableAuthors={availableAuthors}
-          onFilterChange={setFilters}
-          onSelect={(uid) => {
-            setSelectedUid(uid);
-            setMobileTab('edit');
-          }}
-          onCreate={() => void handleCreate()}
-        />
-
-        <EditorPanel
-          question={selectedQuestion}
-          mediaMetas={mediaMetas}
-          mediaUrls={mediaUrls}
-          aiAvailable={aiAvailable}
-          onChange={(next) => void handleUpdateQuestion(next)}
-          onSaveMedia={handleSaveMedia}
-          onDuplicate={() => void handleDuplicate()}
-          onDelete={() => void handleDelete()}
-          onCreate={() => void handleCreate()}
-          onOpenAiTask={(task) => setModal({ kind: 'ai', task, single: true })}
-          onError={(msg) => notify(msg, true)}
-        />
-
-        <StagePreview
-          question={selectedQuestion}
-          mediaUrls={mediaUrls}
-          issues={selectedQuestion ? (validationByUid.map.get(selectedQuestion.uid) ?? []) : []}
-        />
-      </div>
-
-      {showOnboardingNick && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="首次设置出题人昵称"
-        >
-          <form
-            className="modal-card"
-            style={{ maxWidth: 420 }}
-            onSubmit={(e) => {
-              e.preventDefault();
-              saveNickname(nickDraft);
-              setShowOnboardingNick(false);
-            }}
-          >
-            <div className="modal-header">
-              <h2>设置出题人昵称（可选）</h2>
-            </div>
-            <div className="modal-body">
-              <div className="field-hint">
-                无需注册账号。填写的昵称仅保存在本机 localStorage，并自动写入新建题目的 author / updated_by 及导出包的 exporter 字段。
-              </div>
-              <input
-                className="input"
-                placeholder="例如：Alice（留空亦可直接使用）"
-                value={nickDraft}
-                onChange={(e) => setNickDraft(e.target.value)}
-                autoFocus
-              />
-            </div>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setShowOnboardingNick(false)}
-              >
-                暂时跳过
-              </button>
-              <button type="submit" className="btn btn-primary">
-                开始出题
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {modal?.kind === 'export' && (
-        <ExportModal
-          questions={questions}
-          mediaMetas={mediaMetas}
-          defaultExporter={nickname}
-          availableTags={availableTags}
-          availableAuthors={availableAuthors}
-          onClose={() => setModal(null)}
-          onExported={(filename, size) => {
-            setDirty(false);
-            notify(`已导出 ${filename}（${formatBytes(size)}）。`);
-          }}
-          onError={(msg) => notify(msg, true)}
-        />
-      )}
-
-      {modal?.kind === 'import' && (
-        <ImportModal
-          existingUids={new Set(questions.map((q) => q.uid))}
-          defaultAuthor={nickname}
-          onApplyImport={handleApplyImport}
-          onClose={() => setModal(null)}
-          onError={(msg) => notify(msg, true)}
-        />
-      )}
-
-      {modal?.kind === 'ai' && (
+  const aiWorkspace = modal?.kind === 'ai' && !modal.single;
+  const pasteImport = modal?.kind === 'import';
+  const mode = modal?.kind === 'ai' ? modal : null;
+  const single = mode?.single ?? false;
+  function returnToLibrary() {
+    setModal(null);
+    setMobileTab('list');
+    requestAnimationFrame(() => document.querySelector<HTMLElement>('.question-list')?.focus());
+  }
+  function openImport() {
+    setImportMode(importSource ? 'text' : 'file');
+    setModal({ kind:'import' });
+  }
+  const aiSurface = mode || pasteImport ? (
         <AiAssistantModal
-          initialTask={modal.task}
-          currentQuestion={modal.single ? selectedQuestion : null}
+          key={single ? `${selectedQuestion?.uid}:${mode?.task}` : pasteImport ? 'import-paste' : 'batch-' + mode?.task}
+          initialTask={mode?.task ?? 'format_convert'}
+          scope={pasteImport ? 'paste' : single ? undefined : 'batch'}
+          initialSource={pasteImport ? importSource : undefined}
+          onSourceChange={pasteImport ? setImportSource : undefined}
+          initialSelectedUids={mode && !single ? batchIds : undefined}
+          placement={single ? 'editor' : 'workspace'}
+          currentQuestion={single ? selectedQuestion : null}
           allQuestions={questions}
           defaultAuthor={nickname}
           serverConfig={serverConfig}
@@ -719,11 +561,166 @@ export function App() {
             if (!questions.some((q) => q.uid === uid)) return;
             setSelectedUid(uid);
             setMobileTab('edit');
-            setModal(null);
+            if (!single) setModal(null);
             requestAnimationFrame(() => document.getElementById(`q-${field}`)?.focus());
           }}
           onOpenSettings={() => setModal({ kind: 'settings' })}
+          onClose={single ? () => setModal(null) : returnToLibrary}
+          onError={(msg) => notify(msg, true)}
+        />
+  ) : null;
+
+  return (
+    <div className="studio-shell">
+      <header className="topbar bank-topbar">
+        <div className="topbar-left">
+          <div className="brand">
+            <span className="brand-mark">R</span>
+            <span className="brand-name" title={serverConfig.siteName}>
+              {serverConfig.siteName}
+            </span>
+            <span className="bank-brand-mobile" aria-hidden="true">出题工作台</span>
+          </div>
+          <span className={`status-pill ${dirty ? 'dirty' : 'saved'}`} title={dirty ? '有未导出改动' : '已同步至本地'}>
+            {dirty ? '有未导出改动' : '已同步至本地'}
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost topbar-author"
+            title="点击修改出题人昵称"
+            onClick={() => setModal({ kind: 'settings' })}
+          >
+            <span>出题人：{nickname || '匿名'}</span>
+          </button>
+        </div>
+
+        <div className="topbar-right">
+          <button type="button" className="btn bank-library-link" onClick={returnToLibrary} aria-current={!pasteImport && !aiWorkspace && mobileTab==='list'?'page':undefined}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4.5 5.5h5.2c1.3 0 2.3.8 2.3 2v12c0-1.2-1-2-2.3-2H4.5zM19.5 5.5h-5.2c-1.3 0-2.3.8-2.3 2v12c0-1.2 1-2 2.3-2h5.2z"/></svg>
+            题库
+          </button>
+          <button type="button" className="btn bank-settings-link" aria-label="设置" onClick={() => setModal({ kind: 'settings' })}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/><path d="M8 5v4m7 1v4m-5 1v4" strokeWidth="2.5"/></svg>
+            <span>设置</span>
+          </button>
+        </div>
+      </header>
+
+      {pasteImport ? <section className="bank-import-pane" aria-label="导入题目">
+        <header className="bank-import-head">
+          <div><h1>导入题目</h1><p>{importMode==='file' ? '核对文件内容后再存入题库' : '粘贴已写好的题，核对后再存入'}</p></div>
+          <div className="bank-source-switch" role="group" aria-label="题目来源">
+            <button type="button" className={`btn${importMode==='file'?' btn-primary':''}`} aria-pressed={importMode==='file'} onClick={()=>setImportMode('file')}>上传文件</button>
+            <button type="button" className={`btn${importMode==='text'?' btn-primary':''}`} aria-pressed={importMode==='text'} onClick={()=>setImportMode('text')}>粘贴文本</button>
+          </div>
+        </header>
+        <div hidden={importMode!=='file'}>
+          <ImportModal inline existingUids={new Set(questions.map((q)=>q.uid))} defaultAuthor={nickname} onApplyImport={handleApplyImport}
+            onClose={returnToLibrary} onError={(msg)=>notify(msg,true)} />
+        </div>
+        <div hidden={importMode!=='text'}>
+          {localPasteQs.length>0 && <div className="ai-surface bank-local-preview">
+            <h2>核对旧版标准文本</h2>
+            <p>本机识别 {localPasteQs.length} 道题，存入时保留原题型和难度，不发送给 AI。</p>
+            <ol>{localPasteQs.map((q)=><li key={q.uid}>{q.content} · 答案：{q.answer}</li>)}</ol>
+            <button type="button" className="btn btn-primary" disabled={localImportBusy} onClick={async ()=>{
+              setLocalImportBusy(true);
+              try {
+                await handleApplyImport(localPasteQs, [], 'keep_local', `已从标准文本导入 ${localPasteQs.length} 道题`);
+                setImportSource('');
+                returnToLibrary();
+              } catch { notify('写入本地题库失败。', true); }
+              finally { setLocalImportBusy(false); }
+            }}>存入题库（{localPasteQs.length}）</button>
+          </div>}
+          {aiSurface}
+        </div>
+      </section> : aiWorkspace ? aiSurface : <>
+      {mobileTab !== 'list' && <div className="mobile-tabs" role="tablist">
+        {(
+          [
+            ['edit', '编辑题目'],
+            ['preview', '16:9 预览'],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            aria-selected={mobileTab === key}
+            className={`mobile-tab${mobileTab === key ? ' active' : ''}`}
+            onClick={() => setMobileTab(key)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>}
+
+      <div className="workbench" data-tab={mobileTab}>
+        <Sidebar
+          questions={questions}
+          filtered={filteredQuestions}
+          selectedUid={selectedUid}
+          errorUids={validationByUid.errSet}
+          filters={filters}
+          availableTags={availableTags}
+          availableAuthors={availableAuthors}
+          onFilterChange={setFilters}
+          onImport={() => openImport()}
+          onExport={() => setModal({kind:'export'})}
+          batchMode={isBatch}
+          batchIds={batchIds}
+          recentIds={highlight}
+          onBatchToggle={() => { setIsBatch(!isBatch); setBatchIds([]); }}
+          onBatchTask={(task) => setModal({ kind:'ai', task })}
+          onSelect={(uid) => {
+            if (isBatch) { setBatchIds((prev)=>prev.includes(uid) ? prev.filter((id)=>id!==uid) : prev.length < 20 ? [...prev,uid] : prev); return; }
+            setSelectedUid(uid);
+            setMobileTab('edit');
+          }}
+          onCreate={() => void handleCreate()}
+        />
+
+        <EditorPanel
+          question={selectedQuestion}
+          mediaMetas={mediaMetas}
+          mediaUrls={mediaUrls}
+          aiAvailable={aiAvailable}
+          onChange={(next) => void handleUpdateQuestion(next)}
+          onSaveMedia={handleSaveMedia}
+          onDuplicate={() => void handleDuplicate()}
+          onDelete={() => void handleDelete()}
+          onCreate={() => void handleCreate()}
+          onOpenAiTask={(task) => setModal({ kind: 'ai', task, single: true })}
+          aiPanel={modal?.kind === 'ai' && modal.single ? aiSurface : null}
+          requestDistractors={aiAvailable ? (item, blockedSlots) => callAiGenerate(
+            {task:'suggest_distractors', params:{items:[item], blockedSlots}},
+            {accessCode, clientAiConfig:serverConfig.allowClientAiConfig || OFFLINE_BUILD ? clientAiConfig : null, preferClientDirect:OFFLINE_BUILD},
+          ) : undefined}
+          onError={(msg) => notify(msg, true)}
+        />
+
+        <StagePreview
+          question={selectedQuestion}
+          mediaUrls={mediaUrls}
+          issues={selectedQuestion ? (validationByUid.map.get(selectedQuestion.uid) ?? []) : []}
+        />
+      </div>
+
+      </>}
+
+      {modal?.kind === 'export' && (
+        <ExportModal
+          questions={questions}
+          mediaMetas={mediaMetas}
+          defaultExporter={nickname}
+          availableTags={availableTags}
+          availableAuthors={availableAuthors}
           onClose={() => setModal(null)}
+          onExported={(filename, size) => {
+            setDirty(false);
+            notify(`已导出 ${filename}（${formatBytes(size)}）。`);
+          }}
           onError={(msg) => notify(msg, true)}
         />
       )}

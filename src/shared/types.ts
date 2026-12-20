@@ -87,7 +87,7 @@ export interface DuplicateMatch {
   targetPreview: string;
 }
 
-export type AiTaskType = 'format_convert' | 'review' | 'assess_difficulty';
+export type AiTaskType = 'format_convert' | 'review' | 'assess_difficulty' | 'suggest_distractors';
 
 export interface ClientAiConfig {
   endpoint: string;
@@ -108,6 +108,7 @@ export interface AiGenerateRequest {
   task: AiTaskType;
   params: {
     source?: string;
+    blockedSlots?: number[];
     items?: AiItem[];
     audience?: string;
     anchors?: Array<{content: string; level: 1 | 2 | 3}>;
@@ -140,6 +141,7 @@ export interface FormatCandidate {
 }
 
 export type AiGenerateResult =
+  | { task: 'suggest_distractors'; suggestions: Array<{slot: number; text: string}> }
   | { task: 'format_convert'; candidates: FormatCandidate[]; unmappedLines: number[] }
   | { task: 'review'; issues: Array<{id: string; severity: 'error' | 'warning' | 'suggestion'; field: string; evidence: string; message: string}> }
   | { task: 'assess_difficulty'; ratings: Array<{id: string; level: 1 | 2 | 3 | null; reason: string}> };

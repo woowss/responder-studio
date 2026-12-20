@@ -17,6 +17,7 @@ interface ImportModalProps {
     summaryLabel: string,
   ) => Promise<void>;
   onClose: () => void;
+  inline?: boolean;
   onError: (msg: string) => void;
 }
 
@@ -25,6 +26,7 @@ export function ImportModal({
   defaultAuthor,
   onApplyImport,
   onClose,
+  inline = false,
   onError,
 }: ImportModalProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -48,7 +50,10 @@ export function ImportModal({
 
   const [strategy, setStrategy] = useState<ConflictStrategy>('overwrite');
 
+  const [confirmReplace, setConfirmReplace] = useState(false);
+
   async function handleFile(file: File) {
+    setConfirmReplace(false);
     setBusy(true);
     setParsedZip(null);
     setParsedTxt(null);
@@ -89,7 +94,7 @@ export function ImportModal({
   }
 
   async function confirmZipImport() {
-    if (!parsedZip) return;
+    if (!parsedZip || (strategy === 'replace_all' && !confirmReplace)) return;
     setBusy(true);
     try {
       let finalQuestions = parsedZip.questions;
@@ -137,16 +142,16 @@ export function ImportModal({
   }
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="导入题库" onClick={onClose}>
-      <div className="modal-card wide" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
+    <div className={inline ? "bank-file-slot" : "modal-backdrop"} role={inline ? "region" : "dialog"} aria-modal={inline ? undefined : true} aria-label="文件导入" onClick={inline ? undefined : onClose}>
+      <div className={inline ? "ai-surface bank-file-card" : "modal-card wide"} onClick={(e) => e.stopPropagation()}>
+        {!inline && <div className="modal-header">
           <h2>导入 / 重新打开题库（.zip 或旧版 .txt）</h2>
           <button type="button" className="btn btn-sm btn-ghost" onClick={onClose}>
             关闭
           </button>
-        </div>
+        </div>}
 
-        <div className="modal-body">
+        <div className={inline ? "ai-surface-body" : "modal-body"}>
           <div
             className={`dropzone${dragging ? ' dragging' : ''}`}
             style={{ padding: 24, textAlign: 'center', alignItems: 'center' }}
@@ -257,7 +262,7 @@ export function ImportModal({
                         type="radio"
                         name="conflict-strategy"
                         checked={strategy === val}
-                        onChange={() => setStrategy(val)}
+                        onChange={() => { setStrategy(val); setConfirmReplace(false); }}
                         style={{ marginTop: 3 }}
                       />
                       <div>
@@ -295,6 +300,10 @@ export function ImportModal({
           )}
         </div>
 
+        {parsedZip && strategy === 'replace_all' && <label className="bank-import-danger">
+          <input type="checkbox" checked={confirmReplace} onChange={(e)=>setConfirmReplace(e.target.checked)} />
+          我确认清空当前题库及媒体，再加载此题库包。
+        </label>}
         <div className="modal-footer">
           <button type="button" className="btn" onClick={onClose} disabled={busy}>
             取消
@@ -303,7 +312,7 @@ export function ImportModal({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busy}
+              disabled={busy || (strategy === 'replace_all' && !confirmReplace)}
               onClick={() => void confirmZipImport()}
             >
               确认导入 .zip
