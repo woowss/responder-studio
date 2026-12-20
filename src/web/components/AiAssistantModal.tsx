@@ -1,20 +1,11 @@
 import { useMemo, useState } from 'react';
 import { QUESTION_LEVEL_LABELS, QUESTION_TYPE_LABELS } from '../../shared/constants.js';
 import { findDuplicatesForCandidate } from '../../shared/dedup.js';
-import type {
-  AiDraftQuestion,
-  AiGenerateResult,
-  AiTaskType,
-  ClientAiConfig,
-  PublicServerConfig,
-  QuestionLevel,
-  QuestionRecord,
-  QuestionType,
-} from '../../shared/types.js';
+import type { AiGenerateResult, AiTaskType, ClientAiConfig, PublicServerConfig, QuestionRecord } from '../../shared/types.js';
 import { generateUuidV4 } from '../../shared/uuid.js';
 import { callAiGenerate, OFFLINE_BUILD } from '../api/ai-client.js';
 
-interface AiAssistantModalProps {
+interface Props {
   initialTask: AiTaskType;
   currentQuestion: QuestionRecord | null;
   allQuestions: readonly QuestionRecord[];
@@ -23,479 +14,330 @@ interface AiAssistantModalProps {
   accessCode: string;
   clientAiConfig: ClientAiConfig | null;
   onAddDrafts: (records: QuestionRecord[]) => Promise<void>;
-  onApplyToCurrent: (patch: Partial<QuestionRecord>) => void;
+  onApplyLevel: (snapshot: QuestionRecord, level: 1 | 2 | 3) => Promise<boolean>;
   onOpenSettings: () => void;
+  onJumpToField: (uid: string, field: string) => void;
   onClose: () => void;
-  onError: (msg: string) => void;
+  onError: (message: string) => void;
 }
 
-const TASK_LABELS: Record<AiTaskType, string> = {
-  batch_generate: '批量生成草稿',
-  distractors: '补齐选择题干扰项',
-  info_clues: '生成信息题 4 条线索',
-  polish: '题干润色与歧义检查',
-  media_shell: '多媒体题文案壳',
-};
+const labels = { format_convert: '粘贴转格式', review: '审阅题目', assess_difficulty: '标注难度' } as const;
+const severityNames = { error: '错误', warning: '警告', suggestion: '建议' };
+const fields: Record<string, string> = { content: '题干', answer: '答案', options: '选项', info: '线索', notes: '备注', type: '题型' };
+const batchLimit = 20;
+const sourceLimit = 16_000;
+function tuple(x: string[]): [string, string, string, string] {
+  return [x[0] ?? '', x[1] ?? '', x[2] ?? '', x[3] ?? ''];
+}
+function sameQuestion(a: QuestionRecord | undefined, b: QuestionRecord) {
+  return Boolean(a) && JSON.stringify(a) === JSON.stringify(b);
+}
 
-export function AiAssistantModal({
-  initialTask,
-  currentQuestion,
-  allQuestions,
-  defaultAuthor,
-  serverConfig,
-  accessCode,
-  clientAiConfig,
-  onAddDrafts,
-  onApplyToCurrent,
-  onOpenSettings,
-  onClose,
-  onError,
-}: AiAssistantModalProps) {
-  const [task, setTask] = useState<AiTaskType>(initialTask);
-  const [type, setType] = useState<QuestionType>(currentQuestion?.type ?? 0);
-  const [level, setLevel] = useState<QuestionLevel>(currentQuestion?.level === 0 ? 2 : currentQuestion?.level ?? 2);
-  const [topic, setTopic] = useState('');
-  const [count, setCount] = useState(3);
-  const [mediaKind, setMediaKind] = useState<'image' | 'audio'>('image');
-  const [extraInstructions, setExtraInstructions] = useState('');
+function inspectQuestion(q: QuestionRecord): Array<{ field: string; message: string }> {
+  const issues: Array<{ field: string; message: string }> = [];
+  if (!q.content.trim() && !q.image && !q.audio) {
+    issues.push({ field: 'content', message: '未填写题干，也未绑定题干图片或音频。' });
+  }
+  if (!q.answer.trim()) issues.push({ field: 'answer', message: '未填写答案。' });
+  if (q.type === 0) {
+    for (let i = 0; i < 4; i++) {
+      if (!q.options?.[i]?.trim() && !q.option_images?.[i]) {
+        issues.push({ field: `options.${i}`, message: `选项 ${String.fromCharCode(65 + i)} 缺少文字与图片。` });
+      }
+    }
+    if (q.answer.trim() && !/^[ABCD]$/i.test(q.answer.trim())) {
+      issues.push({ field: 'answer', message: '选择题答案必须指向 A、B、C 或 D。' });
+    }
+    const index = ['A', 'B', 'C', 'D'].indexOf(q.answer.trim().toUpperCase());
+    if (index >= 0 && !q.options?.[index]?.trim() && !q.option_images?.[index]) {
+      issues.push({ field: 'answer', message: `答案指向空选项 ${q.answer.trim().toUpperCase()}。` });
+    }
+  } else if (q.type === 2) {
+    for (let i = 0; i < 4; i++) {
+      if (!q.info?.[i]?.trim()) issues.push({ field: `info.${i}`, message: `未填写第 ${i + 1} 条线索。` });
+    }
+  }
+  return issues;
+}
+
+export function AiAssistantModal(p: Props) {
+  const [task, setTask] = useState<AiTaskType>(p.initialTask);
+  const [source, setSource] = useState('');
+  const [audience, setAudience] = useState('');
+  const [anchors, setAnchors] = useState<string[]>(Array.from({length: 9}, () => ''));
+  const [selected, setSelected] = useState<string[]>(p.currentQuestion ? [p.currentQuestion.uid] : []);
+  const [picked, setPicked] = useState<number[]>([]);
+  const [applied, setApplied] = useState<string[]>([]);
+  const [focused, setFocused] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<AiGenerateResult | null>(null);
-  const [selectedIndexes, setSelectedIndexes] = useState<Set<number>>(new Set());
+  const [sent, setSent] = useState<readonly QuestionRecord[]>([]);
 
-  const hasClientConfig = Boolean(clientAiConfig?.endpoint?.trim() && clientAiConfig?.model?.trim());
-  const canCallAi =
-    (serverConfig.aiEnabled && !OFFLINE_BUILD) ||
-    (hasClientConfig && (serverConfig.allowClientAiConfig || OFFLINE_BUILD));
+  const byok = Boolean(
+    p.clientAiConfig?.endpoint?.trim() && p.clientAiConfig?.model?.trim() &&
+    (p.serverConfig.allowClientAiConfig || OFFLINE_BUILD),
+  );
+  const canCall = byok || (!OFFLINE_BUILD && p.serverConfig.aiEnabled);
+  const destination = byok ? (() => {
+    try { return new URL(p.clientAiConfig!.endpoint).host; }
+    catch { return '设置中的自定义接口（请核对地址）'; }
+  })() : '站点管理员配置的 AI 服务（具体域名由站点管理）';
+  const choices = p.currentQuestion ? [p.currentQuestion] : p.allQuestions;
+  const chosen = choices.filter((q) => selected.includes(q.uid));
+  const sourceLines = source.split(/\r\n|\n|\r/);
+  const oversizedSource = sourceLines.length > 400 || new TextEncoder().encode(source).length > sourceLimit;
+  const byResultId = (id: string) => sent[Number(id) - 1];
+  const dup = useMemo(() => {
+    if (result?.task !== 'format_convert') return [];
+    const candidates = result.candidates.map((x, i) => ({ ...x, uid: `format-${i}` }));
+    return candidates.map((q) => findDuplicatesForCandidate(q, [...p.allQuestions, ...candidates])[0]);
+  }, [result, p.allQuestions]);
 
-  const dedupHits = useMemo(() => {
-    if (!result || result.task !== 'batch_generate') return new Map<number, number>();
-    const map = new Map<number, number>();
-    result.questions.forEach((draft, idx) => {
-      const hits = findDuplicatesForCandidate(
-        {
-          uid: `ai-preview-${idx}`,
-          content: draft.content,
-          options: draft.options,
-          info: draft.info,
-          answer: draft.answer,
-        },
-        allQuestions,
-        0.5,
-      );
-      if (hits.length > 0) {
-        map.set(idx, hits[0].similarity);
-      }
-    });
-    return map;
-  }, [result, allQuestions]);
-
-  function draftToRecord(d: AiDraftQuestion): QuestionRecord {
-    const now = new Date().toISOString();
-    const author = defaultAuthor.trim();
-    return {
-      uid: generateUuidV4(),
-      type: d.type,
-      level: d.level,
-      // 强制 draft
-      status: 'draft',
-      content: d.content,
-      answer: d.answer,
-      ...(d.type === 0 && d.options ? { options: d.options } : {}),
-      ...(d.type === 2 && d.info ? { info: d.info } : {}),
-      tags: d.tags,
-      author,
-      updated_by: author,
-      notes: d.notes || '由 AI 辅助生成，请人工核对事实与答案后再切为 ready。',
-      image: '',
-      audio: '',
-      audio_start: 0,
-      audio_end: 0,
-      createdAt: now,
-      updatedAt: now,
-      ...(d.pendingMediaKind
-        ? {
-            pendingMediaNote:
-              d.pendingMediaKind === 'image'
-                ? '待补图片：请在下方题干图片槽位粘贴（Ctrl+V）或拖入图片后核对题目与答案。'
-                : '待补音频：请在下方音频槽位拖入 MP3/WAV/OGG/M4A 并设置起止片段后核对答案。',
-          }
-        : {}),
-    };
+  function resetResult() {
+    setResult(null);
+    setPicked([]);
+    setApplied([]);
+    setFocused(null);
   }
 
-  async function runAi() {
+  async function run() {
     setBusy(true);
-    setResult(null);
-    setSelectedIndexes(new Set());
+    resetResult();
+    setSent(chosen);
     try {
-      const res = await callAiGenerate(
-        {
-          task,
-          params: {
-            type,
-            level,
-            topic: topic.trim() || undefined,
-            count: task === 'batch_generate' ? count : undefined,
-            mediaKind: task === 'media_shell' ? mediaKind : undefined,
-            content: currentQuestion?.content,
-            answer: currentQuestion?.answer,
-            options: currentQuestion?.options,
-            info: currentQuestion?.info,
-            extraInstructions: extraInstructions.trim() || undefined,
-          },
+      setResult(await callAiGenerate({
+        task,
+        params: task === 'format_convert' ? { source } : {
+          items: chosen.map((q, i) => ({
+            id: String(i + 1), type: q.type, content: q.content, answer: q.answer,
+            ...(q.type === 0 && q.options ? { options: q.options } : {}),
+            ...(q.type === 2 && q.info ? { info: q.info } : {}),
+          })),
+          ...(task === 'assess_difficulty' ? {
+            audience: audience.trim(),
+            anchors: anchors.flatMap((content, i) => content.trim() ?
+              [{ content: content.trim(), level: (Math.floor(i / 3) + 1) as 1 | 2 | 3 }] : []),
+          } : {}),
         },
-        {
-          accessCode,
-          clientAiConfig: hasClientConfig ? clientAiConfig : null,
-          preferClientDirect: OFFLINE_BUILD,
-        },
-      );
-      setResult(res);
-      if (res.task === 'batch_generate') {
-        setSelectedIndexes(new Set(res.questions.map((_, i) => i)));
-      }
+      }, {
+        accessCode: p.accessCode,
+        clientAiConfig: byok ? p.clientAiConfig : null,
+        preferClientDirect: OFFLINE_BUILD,
+      }));
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'AI 生成失败。');
+      p.onError(err instanceof Error ? err.message : 'AI 处理失败。');
     } finally {
       setBusy(false);
     }
   }
 
-  async function commitBatchDrafts() {
-    if (!result || result.task !== 'batch_generate') return;
-    const picked = result.questions
-      .filter((_, idx) => selectedIndexes.has(idx))
-      .map(draftToRecord);
-    if (picked.length === 0) {
-      onError('请至少勾选一道要入库的草稿题目。');
-      return;
+  async function importDrafts() {
+    if (result?.task !== 'format_convert') return;
+    const now = new Date().toISOString();
+    const author = p.defaultAuthor.trim();
+    const records = result.candidates.flatMap((q, i): QuestionRecord[] =>
+      !picked.includes(i) || q.type === null || q.missingFields.length ? [] : [{
+        uid: generateUuidV4(), type: q.type, level: 0, status: 'draft',
+        content: q.content, answer: q.answer, notes: q.notes,
+        ...(q.type === 0 ? { options: tuple(q.options) } : {}),
+        ...(q.type === 2 ? { info: tuple(q.info) } : {}),
+        tags: [], author, updated_by: author, image: '', audio: '', audio_start: 0, audio_end: 0,
+        createdAt: now, updatedAt: now,
+      }]);
+    if (!records.length) return;
+    setBusy(true);
+    try {
+      await p.onAddDrafts(records);
+      p.onClose();
+    } catch {
+      p.onError('导入未成功，草稿尚未加入。');
+    } finally {
+      setBusy(false);
     }
-    await onAddDrafts(picked);
-    onClose();
   }
 
-  function applyDistractors() {
-    if (!result || result.task !== 'distractors' || !currentQuestion) return;
-    const ansIdx = ['A', 'B', 'C', 'D'].indexOf(currentQuestion.answer.trim().toUpperCase());
-    const targetIdx = ansIdx >= 0 ? ansIdx : 0;
-    const prevOpts = currentQuestion.options ?? ['', '', '', ''];
-    const correctText = prevOpts[targetIdx] || currentQuestion.answer;
-    const nextOpts: [string, string, string, string] = ['', '', '', ''];
-    let dIdx = 0;
-    for (let i = 0; i < 4; i++) {
-      if (i === targetIdx) nextOpts[i] = correctText;
-      else nextOpts[i] = result.distractors[dIdx++] ?? '';
+  async function apply(id: string, level: 1 | 2 | 3) {
+    const snapshot = byResultId(id);
+    if (!snapshot) return;
+    setBusy(true);
+    try {
+      if (await p.onApplyLevel(snapshot, level)) setApplied((prev) => [...prev, id]);
+      else p.onError('这道题已变化，请重新评估后再采纳。');
+    } catch {
+      p.onError('难度未能保存。');
+    } finally {
+      setBusy(false);
     }
-    onApplyToCurrent({
-      options: nextOpts,
-      status: 'draft',
-      notes: [currentQuestion.notes, result.explanation ? `干扰项说明：${result.explanation}` : '']
-        .filter(Boolean)
-        .join('\n'),
-    });
-    onClose();
   }
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="AI 结构化辅助出题" onClick={onClose}>
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="AI 助手" onClick={() => !busy && p.onClose()}>
       <div className="modal-card wide" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <h2>AI 结构化出题助手</h2>
-          <button type="button" className="btn btn-sm btn-ghost" onClick={onClose}>
-            关闭
-          </button>
+          <h2>AI 助手</h2>
+          <button type="button" className="btn btn-sm btn-ghost" disabled={busy} onClick={p.onClose}>关闭</button>
         </div>
-
         <div className="modal-body">
-          <div className="inline-alert warn">
-            <span>
-              质量护栏：仅将当前指令文本发送给 AI 代理（不会上传未发布题库或图片/音频）。所有 AI 产出强制设为 <strong>draft</strong>，请人工核对事实与答案后再切为 ready。
-            </span>
-          </div>
-
-          {!canCallAi && (
-            <div className="inline-alert info">
-              <span>
-                当前尚未启用可用 AI 接口。管理员可在服务端配置 OpenAI-Compatible 环境变量；或若开启了自定义 AI（BYOK），你可在「设置」中填入自己的接口、模型与 API Key。
-              </span>
-              <button type="button" className="btn btn-sm" onClick={onOpenSettings}>
-                打开设置
-              </button>
-            </div>
-          )}
-
-          <div className="segmented" style={{ flexWrap: 'wrap' }}>
-            {(Object.keys(TASK_LABELS) as AiTaskType[]).map((t) => (
-              <button
-                key={t}
-                type="button"
-                className={`seg-btn${task === t ? ' active' : ''}`}
-                onClick={() => {
-                  setTask(t);
-                  setResult(null);
-                }}
-              >
-                {TASK_LABELS[t]}
-              </button>
+          <div className="inline-alert info">AI 只整理原文、指出疑点和建议难度，不代写题目。</div>
+          {!canCall && <div className="inline-alert warn">
+            当前未配置 AI。手工出题和导入导出不受影响。
+            <button type="button" className="btn btn-sm" onClick={p.onOpenSettings}>打开设置</button>
+          </div>}
+          <div role="group" aria-label="AI 功能" style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            {(Object.keys(labels) as AiTaskType[]).map((t) => (
+              <button key={t} type="button" className={`btn btn-sm${task === t ? ' btn-primary' : ''}`}
+                disabled={busy} aria-pressed={task === t} onClick={() => { setTask(t); resetResult(); }}>{labels[t]}</button>
             ))}
           </div>
-
-          {(task === 'batch_generate' || task === 'media_shell') && (
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 10 }}>
-              <label className="field">
-                <span className="field-label">题型</span>
-                <select className="select" value={type} onChange={(e) => setType(Number(e.target.value) as QuestionType)}>
-                  <option value={0}>选择题</option>
-                  <option value={1}>填空题</option>
-                  <option value={2}>信息题</option>
-                </select>
-              </label>
-              <label className="field">
-                <span className="field-label">难度</span>
-                <select className="select" value={level} onChange={(e) => setLevel(Number(e.target.value) as QuestionLevel)}>
-                  <option value={1}>易 (1)</option>
-                  <option value={2}>中 (2)</option>
-                  <option value={3}>难 (3)</option>
-                </select>
-              </label>
-              {task === 'batch_generate' ? (
-                <label className="field">
-                  <span className="field-label">数量（1–10）</span>
-                  <input
-                    className="input"
-                    type="number"
-                    min={1}
-                    max={10}
-                    value={count}
-                    onChange={(e) => setCount(Math.min(10, Math.max(1, Number(e.target.value) || 1)))}
-                  />
-                </label>
-              ) : (
-                <label className="field">
-                  <span className="field-label">待补媒体类型</span>
-                  <select className="select" value={mediaKind} onChange={(e) => setMediaKind(e.target.value as 'image' | 'audio')}>
-                    <option value="image">图片题文案壳</option>
-                    <option value="audio">音频题文案壳</option>
-                  </select>
-                </label>
-              )}
-            </div>
-          )}
-
-          {(task === 'batch_generate' || task === 'media_shell' || task === 'info_clues') && (
+          {task === 'format_convert' ? (
             <label className="field">
-              <span className="field-label">知识点 / 主题</span>
-              <input
-                className="input"
-                placeholder="例如：中国航天史、大学物理电磁学、常见电子仪器识别…"
-                value={topic}
-                onChange={(e) => setTopic(e.target.value)}
-              />
+              <span className="field-label">粘贴已写好的题目</span>
+              {oversizedSource && <span role="alert">原文超过 400 行或 16 KB，请分批整理。</span>}
+              <textarea className="textarea" rows={7} disabled={busy} value={source} maxLength={sourceLimit}
+                placeholder="保留原编号、选项和明确标注的答案。AI 不会补写缺失内容。"
+                onChange={(e) => { setSource(e.target.value); resetResult(); }} />
             </label>
-          )}
-
-          {(task === 'distractors' || task === 'info_clues' || task === 'polish') && (
-            <div className="ai-draft-card">
-              <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>将读取当前编辑题目的以下文本：</div>
-              {currentQuestion ? (
-                <>
-                  <div><strong>题干：</strong>{currentQuestion.content || '（空）'}</div>
-                  <div><strong>答案：</strong>{currentQuestion.answer || '（空）'}</div>
-                </>
-              ) : (
-                <div style={{ color: 'var(--danger)' }}>请先选中或新建一道题目。</div>
-              )}
-            </div>
-          )}
-
-          <label className="field">
-            <span className="field-label">补充约束（可选）</span>
-            <input
-              className="input"
-              placeholder="例如：面向大一通识竞赛、避免冷门缩写、控制在一句话内…"
-              value={extraInstructions}
-              onChange={(e) => setExtraInstructions(e.target.value)}
-            />
-          </label>
-
-          {/* 结构化结果预览 */}
-          {result?.task === 'batch_generate' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <strong>生成了 {result.questions.length} 道草稿（勾选要入库的题目）：</strong>
-              {result.questions.map((d, idx) => {
-                const dupSim = dedupHits.get(idx);
-                return (
-                  <label key={idx} className="ai-draft-card" style={{ cursor: 'pointer' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <input
-                          type="checkbox"
-                          checked={selectedIndexes.has(idx)}
-                          onChange={(e) => {
-                            const next = new Set(selectedIndexes);
-                            if (e.target.checked) next.add(idx);
-                            else next.delete(idx);
-                            setSelectedIndexes(next);
-                          }}
-                        />
-                        <span className="badge draft">draft</span>
-                        <span className="badge">{QUESTION_TYPE_LABELS[d.type]}</span>
-                        <span className="badge">{QUESTION_LEVEL_LABELS[d.level]}</span>
-                      </div>
-                      {dupSim !== undefined && (
-                        <span className="badge error">
-                          疑似与现有题重复 ({Math.round(dupSim * 100)}%)
-                        </span>
-                      )}
-                    </div>
-                    <div style={{ fontWeight: 600 }}>{d.content}</div>
-                    {d.options && (
-                      <div className="field-hint">
-                        {d.options.map((o, i) => `${String.fromCharCode(65 + i)}. ${o}`).join('  |  ')}
-                      </div>
-                    )}
-                    {d.info && (
-                      <ol style={{ margin: 0, paddingLeft: 18, fontSize: 12, color: 'var(--ink-secondary)' }}>
-                        {d.info.map((c, i) => (
-                          <li key={i}>{c}</li>
-                        ))}
-                      </ol>
-                    )}
-                    <div style={{ fontSize: 12 }}>
-                      <strong>参考答案：</strong>{d.answer}
-                      {d.notes ? ` · 依据：${d.notes}` : ''}
-                    </div>
-                  </label>
-                );
-              })}
-            </div>
-          )}
-
-          {result?.task === 'distractors' && (
-            <div className="ai-draft-card">
-              <strong>生成的 3 个干扰项：</strong>
-              <ul style={{ margin: 0, paddingLeft: 18 }}>
-                {result.distractors.map((d, i) => (
-                  <li key={i}>{d}</li>
-                ))}
-              </ul>
-              {result.explanation && <div className="field-hint">{result.explanation}</div>}
-            </div>
-          )}
-
-          {result?.task === 'info_clues' && (
-            <div className="ai-draft-card">
-              <strong>生成的 4 条渐进线索（由难到易）：</strong>
-              <ol style={{ margin: 0, paddingLeft: 18 }}>
-                {result.clues.map((c, i) => (
-                  <li key={i}>{c}</li>
-                ))}
-              </ol>
-              {result.explanation && <div className="field-hint">{result.explanation}</div>}
-            </div>
-          )}
-
-          {result?.task === 'polish' && (
-            <div className="ai-draft-card">
-              <div><strong>润色后题干：</strong>{result.polishedContent}</div>
-              {result.uniquenessCheck && (
-                <div className="field-hint"><strong>答案唯一性：</strong>{result.uniquenessCheck}</div>
-              )}
-              {result.ambiguityNotes.length > 0 && (
-                <div className="field-hint">
-                  <strong>歧义检查：</strong>{result.ambiguityNotes.join('；')}
+          ) : (
+            <>
+              <fieldset disabled={busy} className="field">
+                <legend>选择要发送的题目（{chosen.length}/{batchLimit}）</legend>
+                <div style={{ maxHeight: '14rem', overflow: 'auto', overflowWrap: 'anywhere' }}>
+                  {!choices.length && <p>题库中没有可选题目。</p>}
+                  {choices.map((q, idx) => {
+                    const checked = selected.includes(q.uid);
+                    return <label key={q.uid} style={{ display: 'block' }}>
+                      <input type="checkbox" checked={checked} disabled={!checked && selected.length >= batchLimit}
+                        onChange={() => { setSelected((prev) => checked ? prev.filter((x) => x !== q.uid) : [...prev, q.uid]); resetResult(); }} />
+                      {idx + 1}. {q.content.trim().slice(0, 90) || q.info?.find(Boolean)?.slice(0, 90) || '未填写题干'}
+                    </label>;
+                  })}
                 </div>
-              )}
-              {result.suggestedNotes && (
-                <div className="field-hint"><strong>建议备注：</strong>{result.suggestedNotes}</div>
-              )}
-            </div>
-          )}
+              </fieldset>
+              {task === 'assess_difficulty' && <>
+                <label className="field">
+                  <span className="field-label">参赛对象和作答条件</span>
+                  <input className="input" value={audience} disabled={busy} maxLength={200}
+                    placeholder="例如：高中组，限时 30 秒，不查资料"
+                    onChange={(e) => { setAudience(e.target.value); resetResult(); }} />
+                </label>
+                <details>
+                  <summary>可选：添加人工确认的难度参照（也会发送）</summary>
+                  <p className="muted">建议每档提供 2–3 道不同的已确认参照题。可以少填；参照不全的档次按通用标准评估。</p>
+                  {([1, 2, 3] as const).map((level) => {
+                    const offset = (level - 1) * 3;
+                    return <fieldset key={level}>
+                      <legend>{QUESTION_LEVEL_LABELS[level]}级参照题</legend>
+                      {anchors.slice(offset, offset + 3).map((anchor, slot) => (
+                        <label className="field" key={slot}>
+                          <span className="field-label">{QUESTION_LEVEL_LABELS[level]}级参照题 {slot + 1}</span>
+                          <textarea className="textarea" rows={2} disabled={busy} value={anchor}
+                            onChange={(e) => { setAnchors((prev) => prev.map((x, i) => i === offset + slot ? e.target.value : x)); resetResult(); }} />
+                        </label>
+                      ))}
+                    </fieldset>;
+                  })}
 
-          {result?.task === 'media_shell' && (
-            <div className="ai-draft-card">
-              <div style={{ display: 'flex', gap: 6 }}>
-                <span className="badge draft">draft</span>
-                <span className="badge media">
-                  待补{result.question.pendingMediaKind === 'audio' ? '音频' : '图片'}
-                </span>
-              </div>
-              <div style={{ fontWeight: 600 }}>{result.question.content}</div>
-              <div className="field-hint">参考答案：{result.question.answer}</div>
-              <div className="field-hint">{result.question.notes}</div>
-            </div>
+                </details>
+              </>}
+            </>
           )}
+          <div className="inline-alert info" style={{ overflowWrap: 'anywhere' }}>
+            将发送至 {destination}：{task === 'format_convert' ? '上方粘贴的原文' : `选中的 ${chosen.length} 道题及已填写的评估条件`}。不发送附件或整个题库。
+          </div>
+
+          {result?.task === 'format_convert' && <section aria-label="格式整理结果">
+            <h3>核对原文和提取结果</h3>
+            {!result.candidates.length && <p>没有可识别的题目，请核对原文标记。</p>}
+            {result.unmappedLines.length > 0 && <details open>
+              <summary>有 {result.unmappedLines.length} 行未识别，不会自动导入</summary>
+              <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{result.unmappedLines.map((line) => `${line}  ${sourceLines[line - 1] ?? ''}`).join('\n')}</pre>
+            </details>}
+            {result.candidates.map((q, i) => {
+              const missing = q.type === null || q.missingFields.length > 0;
+              return <div className="field" key={i} style={{ borderBottom: '1px solid var(--border, #ccc)', padding: '0.75rem 0', overflowWrap: 'anywhere' }}>
+                <label>
+                  <input type="checkbox" disabled={busy || missing} checked={picked.includes(i)}
+                    onChange={(e) => { setPicked((prev) => e.target.checked ? [...prev, i] : prev.filter((x) => x !== i)); }} />
+                  <strong>{i + 1}. {q.type === null ? '待确认题型' : QUESTION_TYPE_LABELS[q.type]}</strong>
+                </label>
+                {missing && <div className="inline-alert warn">待补：{q.missingFields.map((f) => fields[f] ?? f).join('、') || '题型'}。在上方粘贴框补齐原文中缺少的字段，再点「发送并粘贴转格式」重新核对。</div>}
+                {dup[i] && <div className="inline-alert warn">可能重复（{Math.round(dup[i].similarity * 100)}%）：{dup[i].targetPreview}。核对后仍可勾选。</div>}
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
+                  <div style={{ flex: '1 1 14rem', minWidth: 0 }}>
+                    <strong>原文</strong>
+                    <pre style={{ whiteSpace: 'pre-wrap', margin: '4px 0' }}>{q.sourceLines.map((line) => `${line}  ${sourceLines[line - 1] ?? ''}`).join('\n')}</pre>
+                  </div>
+                  <div style={{ flex: '1 1 14rem', minWidth: 0, whiteSpace: 'pre-wrap' }}>
+                    <strong>提取结果</strong>
+                    <div>{q.content || '题干未识别'}</div>
+                    {q.options.map((text, idx) => <div key={idx}>{String.fromCharCode(65 + idx)}. {text || '未识别'}</div>)}
+                    {q.info.map((text, idx) => <div key={idx}>线索 {idx + 1}：{text || '未识别'}</div>)}
+                    <div>答案：{q.answer || '未识别'}</div>
+                    {q.notes && <div>备注：{q.notes}</div>}
+                  </div>
+                </div>
+              </div>;
+            })}
+          </section>}
+          {task === 'review' && chosen.length > 0 && <section aria-label="本地结构检查">
+            <h3>本地结构检查</h3>
+            <p>选题后自动检查，不发送给 AI。</p>
+            {chosen.every((q) => !inspectQuestion(q).length) && <p>未发现必填项、选项或答案格式错误。</p>}
+            {chosen.flatMap((q, index) => inspectQuestion(q).map((issue) =>
+              <div key={`${q.uid}-${issue.field}-${issue.message}`} className="field">
+                <strong>错误 · 第 {index + 1} 题</strong>
+                <div>{issue.message}</div>
+                <button type="button" className="btn btn-sm" disabled={busy}
+                  onClick={() => p.onJumpToField(q.uid, issue.field)}>去编辑此处（关闭审阅）</button>
+              </div>,
+            ))}
+          </section>}
+          {result?.task === 'review' && <section aria-label="审阅结果" style={{ overflowWrap: 'anywhere' }}>
+            <h3>审阅结果</h3>
+            {!result.issues.length && <p>本次未发现可指出的问题，不等同于事实已核实。</p>}
+            {[...result.issues].sort((a, b) =>
+              Object.keys(severityNames).indexOf(a.severity) - Object.keys(severityNames).indexOf(b.severity))
+              .map((issue, i) => <div key={i} className="field">
+                <button type="button" className="btn btn-sm" aria-expanded={focused === String(i)}
+                  onClick={() => setFocused((old) => old === String(i) ? null : String(i))}>
+                  {severityNames[issue.severity]} · 第 {issue.id} 题 · {fields[issue.field] ?? (issue.field.startsWith('options.') ? `选项 ${String.fromCharCode(65 + Number(issue.field.slice(8)))}` : issue.field.startsWith('info.') ? `线索 ${Number(issue.field.slice(5)) + 1}` : issue.field)}
+                </button>
+                <div>{issue.message}</div>
+                <div>原文证据：{issue.evidence}</div>
+                {focused === String(i) && <div>
+                  <div>题干：{byResultId(issue.id)?.content || '无文本题干'}</div>
+                  {byResultId(issue.id) && <button className="btn btn-sm" type="button" disabled={busy}
+                    onClick={() => p.onJumpToField(byResultId(issue.id).uid, issue.field)}>去编辑此处（关闭审阅）</button>}
+                </div>}
+              </div>)}
+          </section>}
+          {result?.task === 'assess_difficulty' && <section aria-label="难度评估结果" style={{ overflowWrap: 'anywhere' }}>
+            <h3>难度建议</h3>
+            {result.ratings.map((rating) => {
+              const q = byResultId(rating.id);
+              const stale = q ? !sameQuestion(p.allQuestions.find((current) => current.uid === q.uid), q) : true;
+              const level = rating.level;
+              return <div key={rating.id} className="field">
+                <strong>第 {rating.id} 题 · {q?.content.slice(0, 80) || '无文本题干'}</strong>
+                <div>{q && QUESTION_LEVEL_LABELS[q.level]} → {level === null ? '待人工' : QUESTION_LEVEL_LABELS[level]}</div>
+                <div>{rating.reason}</div>
+                {applied.includes(rating.id) ? <span>已采纳</span> :
+                  stale ? <span>题目已更新，请重新评估</span> :
+                  level !== null && level !== q?.level &&
+                  <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void apply(rating.id, level)}>采纳此题难度</button>}
+              </div>;
+            })}
+          </section>}
         </div>
-
         <div className="modal-footer">
-          <button type="button" className="btn" onClick={onClose} disabled={busy}>
-            关闭
+          <button type="button" className="btn" onClick={() => void run()}
+            disabled={busy || !canCall || (task === 'format_convert' ? !source.trim() || oversizedSource : !chosen.length) ||
+              (task === 'assess_difficulty' && !audience.trim())}>
+            {busy ? '处理中…' : `发送并${labels[task]}`}
           </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={
-              busy ||
-              !canCallAi ||
-              ((task === 'distractors' || task === 'info_clues' || task === 'polish') &&
-                !currentQuestion)
-            }
-            onClick={() => void runAi()}
-          >
-            {busy ? '生成中…' : '执行 AI 生成'}
-          </button>
-
-          {result?.task === 'batch_generate' && (
-            <button type="button" className="btn btn-primary" onClick={() => void commitBatchDrafts()}>
-              将选中 {selectedIndexes.size} 题以 draft 入库
-            </button>
-          )}
-          {result?.task === 'distractors' && (
-            <button type="button" className="btn btn-primary" onClick={applyDistractors}>
-              填入当前选项（保留答案）
-            </button>
-          )}
-          {result?.task === 'info_clues' && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => {
-                onApplyToCurrent({ info: result.clues, status: 'draft' });
-                onClose();
-              }}
-            >
-              填入 4 条线索
-            </button>
-          )}
-          {result?.task === 'polish' && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => {
-                onApplyToCurrent({
-                  content: result.polishedContent,
-                  notes: [currentQuestion?.notes ?? '', result.suggestedNotes]
-                    .filter(Boolean)
-                    .join('\n'),
-                });
-                onClose();
-              }}
-            >
-              应用润色结果
-            </button>
-          )}
-          {result?.task === 'media_shell' && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={async () => {
-                await onAddDrafts([draftToRecord(result.question)]);
-                onClose();
-              }}
-            >
-              以 draft 入库并稍后补媒体
-            </button>
-          )}
+          {task === 'format_convert' && result?.task === 'format_convert' &&
+            <button type="button" className="btn btn-primary" disabled={busy || !picked.length}
+              onClick={() => void importDrafts()}>导入选中的草稿（{picked.length}）</button>}
         </div>
       </div>
     </div>

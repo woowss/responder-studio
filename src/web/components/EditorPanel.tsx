@@ -176,15 +176,18 @@ export function EditorPanel({
             <label className="field-label" htmlFor="q-content">
               题干{question.image || question.audio ? '（已绑定媒体，可留空）' : ''}
             </label>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
               {aiAvailable && (
                 <button
                   type="button"
                   className="btn btn-sm"
-                  onClick={() => onOpenAiTask('polish')}
+                  onClick={() => onOpenAiTask('review')}
                 >
-                  AI 润色与查歧义
+                  AI 审阅
                 </button>
+              )}
+              {aiAvailable && (
+                <button type="button" className="btn btn-sm" onClick={() => onOpenAiTask('assess_difficulty')}>AI 评难度</button>
               )}
               <span className="field-hint mono">
                 {contentBytes} / {MAX_CONTENT_BYTES} B
@@ -240,15 +243,6 @@ export function EditorPanel({
           <div className="field">
             <div className="field-head">
               <span className="field-label">选项（点击字母设正确答案；支持纯图或图文混排）</span>
-              {aiAvailable && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => onOpenAiTask('distractors')}
-                >
-                  AI 补齐干扰项
-                </button>
-              )}
             </div>
             <div className="options-editor">
               {CHOICE_LETTERS.map((letter, idx) => {
@@ -269,6 +263,7 @@ export function EditorPanel({
                         {letter}
                       </button>
                       <input
+                        id={`q-options.${idx}`}
                         className="input"
                         placeholder={
                           optImgName
@@ -332,20 +327,12 @@ export function EditorPanel({
           <div className="field">
             <div className="field-head">
               <span className="field-label">渐进线索（4 条，由难到易；大屏始终垂直单列）</span>
-              {aiAvailable && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => onOpenAiTask('info_clues')}
-                >
-                  AI 生成线索
-                </button>
-              )}
             </div>
             <div className="options-editor">
               {[0, 1, 2, 3].map((idx) => (
                 <input
                   key={idx}
+                  id={`q-info.${idx}`}
                   className="input"
                   placeholder={`线索 ${idx + 1}（${idx === 0 ? '最难' : idx === 3 ? '最易' : '过渡'}）`}
                   value={info[idx] ?? ''}

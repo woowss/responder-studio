@@ -87,12 +87,7 @@ export interface DuplicateMatch {
   targetPreview: string;
 }
 
-export type AiTaskType =
-  | 'batch_generate'
-  | 'distractors'
-  | 'info_clues'
-  | 'polish'
-  | 'media_shell';
+export type AiTaskType = 'format_convert' | 'review' | 'assess_difficulty';
 
 export interface ClientAiConfig {
   endpoint: string;
@@ -100,19 +95,22 @@ export interface ClientAiConfig {
   apiKey: string;
 }
 
+export interface AiItem {
+  id: string;
+  type: QuestionType;
+  content: string;
+  answer: string;
+  options?: string[];
+  info?: string[];
+}
+
 export interface AiGenerateRequest {
   task: AiTaskType;
   params: {
-    topic?: string;
-    type?: QuestionType;
-    level?: QuestionLevel;
-    count?: number;
-    content?: string;
-    answer?: string;
-    options?: string[];
-    info?: string[];
-    mediaKind?: 'image' | 'audio';
-    extraInstructions?: string;
+    source?: string;
+    items?: AiItem[];
+    audience?: string;
+    anchors?: Array<{content: string; level: 1 | 2 | 3}>;
   };
   clientConfig?: ClientAiConfig;
 }
@@ -130,18 +128,21 @@ export interface AiDraftQuestion {
   pendingMediaKind?: 'image' | 'audio';
 }
 
+export interface FormatCandidate {
+  type: QuestionType | null;
+  content: string;
+  answer: string;
+  options: string[];
+  info: string[];
+  notes: string;
+  missingFields: string[];
+  sourceLines: number[];
+}
+
 export type AiGenerateResult =
-  | { task: 'batch_generate'; questions: AiDraftQuestion[] }
-  | { task: 'distractors'; distractors: [string, string, string]; explanation: string }
-  | { task: 'info_clues'; clues: [string, string, string, string]; explanation: string }
-  | {
-      task: 'polish';
-      polishedContent: string;
-      ambiguityNotes: string[];
-      uniquenessCheck: string;
-      suggestedNotes: string;
-    }
-  | { task: 'media_shell'; question: AiDraftQuestion };
+  | { task: 'format_convert'; candidates: FormatCandidate[]; unmappedLines: number[] }
+  | { task: 'review'; issues: Array<{id: string; severity: 'error' | 'warning' | 'suggestion'; field: string; evidence: string; message: string}> }
+  | { task: 'assess_difficulty'; ratings: Array<{id: string; level: 1 | 2 | 3 | null; reason: string}> };
 
 export interface PublicServerConfig {
   siteName: string;

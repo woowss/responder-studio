@@ -109,7 +109,7 @@ export function App() {
     | { kind: 'export' }
     | { kind: 'import' }
     | { kind: 'settings' }
-    | { kind: 'ai'; task: AiTaskType }
+    | { kind: 'ai'; task: AiTaskType; single?: boolean }
   >(null);
 
   const [showOnboardingNick, setShowOnboardingNick] = useState(
@@ -431,7 +431,7 @@ export function App() {
     setQuestions((prev) => [...records, ...prev]);
     if (records[0]) setSelectedUid(records[0].uid);
     setDirty(true);
-    notify(`已将 ${records.length} 道 AI 草稿（draft）加入本地题库，请人工核对后再切为 ready。`);
+    notify(`已将 ${records.length} 道 整理后的草稿（draft）加入本地题库，请人工核对后再切为 ready。`);
   }
 
   async function handleCleanupUnusedMedia(): Promise<number> {
@@ -535,12 +535,12 @@ export function App() {
           <button
             type="button"
             className="btn"
-            aria-label={aiAvailable ? 'AI 出题' : 'AI 出题（未配置）'}
-            title={aiAvailable ? undefined : 'AI 出题未配置'}
-            onClick={() => setModal({ kind: 'ai', task: 'batch_generate' })}
+            aria-label={aiAvailable ? 'AI 助手' : 'AI 助手（未配置）'}
+            title={aiAvailable ? undefined : 'AI 助手未配置'}
+            onClick={() => setModal({ kind: 'ai', task: 'format_convert' })}
           >
             <span>
-              AI 出题{!aiAvailable && <span className="topbar-ai-status">（未配置）</span>}
+              AI 助手{!aiAvailable && <span className="topbar-ai-status">（未配置）</span>}
             </span>
           </button>
           <button
@@ -607,7 +607,7 @@ export function App() {
           onDuplicate={() => void handleDuplicate()}
           onDelete={() => void handleDelete()}
           onCreate={() => void handleCreate()}
-          onOpenAiTask={(task) => setModal({ kind: 'ai', task })}
+          onOpenAiTask={(task) => setModal({ kind: 'ai', task, single: true })}
           onError={(msg) => notify(msg, true)}
         />
 
@@ -694,17 +694,33 @@ export function App() {
       {modal?.kind === 'ai' && (
         <AiAssistantModal
           initialTask={modal.task}
-          currentQuestion={selectedQuestion}
+          currentQuestion={modal.single ? selectedQuestion : null}
           allQuestions={questions}
           defaultAuthor={nickname}
           serverConfig={serverConfig}
           accessCode={accessCode}
           clientAiConfig={clientAiConfig}
           onAddDrafts={handleAddAiDrafts}
-          onApplyToCurrent={(patch) => {
-            if (!selectedQuestion) return;
-            void handleUpdateQuestion({ ...selectedQuestion, ...patch });
-            notify('已应用 AI 建议到当前题目，请人工核对后再切换为 ready。');
+          onApplyLevel={async (snapshot, level) => {
+            const current = questions.find((q) => q.uid === snapshot.uid);
+            if (!current || JSON.stringify(current) !== JSON.stringify(snapshot)) return false;
+            const updated = {
+              ...current,
+              level,
+              updatedAt: new Date().toISOString(),
+              updated_by: nickname.trim() || current.updated_by,
+            };
+            await putQuestion(updated);
+            setQuestions((prev) => prev.map((q) => q.uid === updated.uid ? updated : q));
+            setDirty(true);
+            return true;
+          }}
+          onJumpToField={(uid, field) => {
+            if (!questions.some((q) => q.uid === uid)) return;
+            setSelectedUid(uid);
+            setMobileTab('edit');
+            setModal(null);
+            requestAnimationFrame(() => document.getElementById(`q-${field}`)?.focus());
           }}
           onOpenSettings={() => setModal({ kind: 'settings' })}
           onClose={() => setModal(null)}

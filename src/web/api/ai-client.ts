@@ -1,4 +1,4 @@
-import { validateAiTaskResponse } from '../../shared/ai-schema.js';
+import { aiInput, buildAiMessages, validateAiTaskResponse } from '../../shared/ai-schema.js';
 import type {
   AiGenerateRequest,
   AiGenerateResult,
@@ -56,59 +56,24 @@ function buildDirectEndpoint(raw: string): string {
   }
 }
 
-function buildClientDirectMessages(req: AiGenerateRequest) {
-  const { task, params } = req;
-  const typeName = params.type === 0 ? '选择题' : params.type === 1 ? '填空题' : '信息题';
-  const level = params.level ?? 2;
-  const sys =
-    '你是严谨的竞赛出题助手。只输出纯 JSON 对象，不要包含额外文字。题目默认设为 draft，请确保无歧义、答案唯一。';
-
-  if (task === 'batch_generate') {
-    const schema =
-      params.type === 0
-        ? '{"questions":[{"type":0,"level":2,"content":"题干","options":["A","B","C","D"],"answer":"A","tags":["标签"],"notes":"依据"}]}'
-        : params.type === 1
-          ? '{"questions":[{"type":1,"level":2,"content":"题干","answer":"唯一答案","tags":["标签"],"notes":"依据"}]}'
-          : '{"questions":[{"type":2,"level":2,"content":"题干","info":["线索1","线索2","线索3","线索4"],"answer":"答案","tags":["标签"],"notes":"依据"}]}';
-    return [
-      { role: 'system', content: `${sys} Schema: ${schema}` },
-      {
-        role: 'user',
-        content: `请生成 ${params.count ?? 3} 道${typeName}（难度 ${level}），主题：${params.topic ?? ''}。${params.extraInstructions ?? ''}`,
-      },
-    ];
-  }
-  if (task === 'distractors') {
-    return [
-      { role: 'system', content: `${sys} Schema: {"distractors":["1","2","3"],"explanation":""}` },
-      { role: 'user', content: `题干：${params.content ?? ''}\n正确答案：${params.answer ?? ''}\n${params.extraInstructions ?? ''}` },
-    ];
-  }
-  if (task === 'info_clues') {
-    return [
-      { role: 'system', content: `${sys} Schema: {"clues":["最难1","2","3","最易4"],"explanation":""}` },
-      { role: 'user', content: `答案：${params.answer ?? ''}\n主题：${params.topic ?? ''}\n${params.extraInstructions ?? ''}` },
-    ];
-  }
-  if (task === 'polish') {
-    return [
-      {
-        role: 'system',
-        content: `${sys} Schema: {"polished_content":"","ambiguity_notes":[],"uniqueness_check":"","suggested_notes":""}`,
-      },
-      {
-        role: 'user',
-        content: `题型：${typeName}\n题干：${params.content ?? ''}\n答案：${params.answer ?? ''}\n${params.extraInstructions ?? ''}`,
-      },
-    ];
-  }
-  return [
-    {
-      role: 'system',
-      content: `${sys} Schema: {"question":{"type":${params.type ?? 0},"level":${level},"content":"","answer":"","options":["A","B","C","D"],"tags":[],"notes":"请补充媒体"}}`,
-    },
-    { role: 'user', content: `生成${params.mediaKind === 'audio' ? '音频' : '图片'}多媒体题文案壳，主题：${params.topic ?? ''}` },
-  ];
+async function readBoundedAiJson(res: Response): Promise<unknown> {
+  const stream = res.body?.getReader();
+  if (!stream) throw new Error('AI 接口没有返回内容。');
+  const decoder = new TextDecoder();
+  let size = 0, body = '';
+  try {
+    for (;;) {
+      const {value,done} = await stream.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 1_000_000) {
+        await stream.cancel();
+        throw new Error('AI 返回内容超过安全上限。');
+      }
+      body += decoder.decode(value,{stream:true});
+    }
+    return JSON.parse(body+decoder.decode()) as unknown;
+  } finally { stream.releaseLock(); }
 }
 
 export async function callAiGenerate(
@@ -120,7 +85,8 @@ export async function callAiGenerate(
   },
 ): Promise<AiGenerateResult> {
   const payload: AiGenerateRequest = {
-    ...request,
+    task: request.task,
+    params: aiInput(request),
     ...(options.clientAiConfig?.endpoint?.trim()
       ? { clientConfig: options.clientAiConfig }
       : {}),
@@ -132,7 +98,10 @@ export async function callAiGenerate(
     if (!cfg || !cfg.endpoint.trim() || !cfg.model.trim()) {
       throw new Error('离线模式下请先在「设置」中填入自定义 OpenAI-Compatible AI 接口与模型。');
     }
-    const url = buildDirectEndpoint(cfg.endpoint);
+    const url = new URL(buildDirectEndpoint(cfg.endpoint));
+    if (!['http:','https:'].includes(url.protocol) || url.username || url.password) {
+      throw new Error('AI 接口必须是无内嵌账号密码的 HTTP(S) 地址。');
+    }
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
@@ -141,28 +110,26 @@ export async function callAiGenerate(
     }
     const res = await fetch(url, {
       method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(60_000),
       headers,
       body: JSON.stringify({
         model: cfg.model.trim(),
-        messages: buildClientDirectMessages(request),
-        temperature: request.task === 'polish' ? 0.3 : 0.6,
+        messages: buildAiMessages(request),
+        temperature: 0.2,
       }),
     });
     if (!res.ok) {
       throw new Error(`自定义 AI 接口返回状态 ${res.status}（若为跨域限制请改用 Docker 代理部署）。`);
     }
-    const data = (await res.json()) as {
+    const data = (await readBoundedAiJson(res)) as {
       choices?: Array<{ message?: { content?: string } }>;
     };
     const content = data?.choices?.[0]?.message?.content;
     if (typeof content !== 'string') {
       throw new Error('上游 AI 响应缺少 choices[0].message.content。');
     }
-    return validateAiTaskResponse(request.task, content, {
-      type: request.params.type,
-      level: request.params.level,
-      mediaKind: request.params.mediaKind,
-    });
+    return validateAiTaskResponse(request, content);
   }
 
   const headers: Record<string, string> = {

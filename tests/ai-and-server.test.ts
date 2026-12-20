@@ -4,47 +4,72 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { loadServerConfig } from '../src/server/config.js';
 import { createAppServer } from '../src/server/index.js';
 import { isPrivateOrForbiddenIp, validateAndPinUpstreamUrl } from '../src/server/ssrf.js';
-import { validateAiTaskResponse } from '../src/shared/ai-schema.js';
+import { aiInput, validateAiTaskResponse } from '../src/shared/ai-schema.js';
 import { redactSecrets } from '../src/shared/redact.js';
 
 describe('AI schema validation & secret redaction', () => {
-  it('forces status=draft and rejects malformed JSON or invalid fields', () => {
-    const valid = JSON.stringify({
-      questions: [
-        {
-          type: 0,
-          level: 2,
-          status: 'ready', // 必须被强制覆盖为 draft
-          content: '示波器主要观测什么？',
-          options: ['电压随时间变化曲线', '电阻值', '质量', '温度'],
-          answer: 'a',
-          tags: ['电子'],
-          notes: '教材第一章',
-        },
-      ],
+  it('copies only source text and refuses inferred answers and fabricated text', () => {
+    const req = {task:'format_convert' as const,params:{source:'单位是？\nA. 欧姆\n答案：A'}};
+    const question = {type:0,content:[[1,'单位是？']],options:[[[2,'欧姆']],null,null,null],answer:[[3,'A']]};
+    expect(validateAiTaskResponse(req,JSON.stringify({questions:[question]}))).toMatchObject({
+      candidates:[{answer:'A',options:['欧姆','','',''],missingFields:['选项 B','选项 C','选项 D']}],
     });
-    const parsed = validateAiTaskResponse('batch_generate', valid, { type: 0, level: 2 });
-    expect(parsed.task).toBe('batch_generate');
-    if (parsed.task === 'batch_generate') {
-      expect(parsed.questions[0].status).toBe('draft');
-      expect(parsed.questions[0].answer).toBe('A');
-    }
+    expect(validateAiTaskResponse({...req,params:{source:'单位是？\nA. 欧姆'}},JSON.stringify({questions:[{...question,answer:[[2,'A']]}]}))).toMatchObject({candidates:[{answer:''}]});
+    expect(()=>validateAiTaskResponse(req,JSON.stringify({questions:[{...question,content:[[1,'编造题干']]}]}))).toThrow();
+    expect(()=>validateAiTaskResponse(req,'malformed')).toThrow();
+    expect(()=>validateAiTaskResponse(req,JSON.stringify({questions:[{...question,options:[null,[[2,'欧姆']],null,null]}]}))).toThrow();
+    expect(validateAiTaskResponse(req,JSON.stringify({questions:[question]}))).toMatchObject({unmappedLines:[]});
+  });
 
-    // 畸形 JSON / 缺少选项 / 非法答案必须抛错
-    expect(() => validateAiTaskResponse('batch_generate', 'not json at all')).toThrow();
-    expect(() => validateAiTaskResponse('batch_generate', '{"questions":[]}')).toThrow();
-    expect(() =>
-      validateAiTaskResponse('distractors', '{"distractors":["only-one"]}'),
-    ).toThrow();
-    expect(() =>
-      validateAiTaskResponse('info_clues', '{"clues":["1","2","3"]}'),
-    ).toThrow();
-    expect(() =>
-      validateAiTaskResponse(
-        'batch_generate',
-        '{"questions":[{"type":0,"level":2,"content":"x","options":["a","b","c","d"],"answer":"E"}]}',
-      ),
-    ).toThrow();
+  it('rejects fields from another numbered question and preserves numbered info clues',()=>{
+    const bad = {questions:[{type:1,content:[[1,'甲是什么？']],answer:[[4,'乙答案']]}]};
+    expect(()=>validateAiTaskResponse({task:'format_convert',params:{
+      source:'1. 甲是什么？\n答案：甲答案\n2. 乙是什么？\n答案：乙答案',
+    }},JSON.stringify(bad))).toThrow(/题号/);
+    const info = {questions:[{type:2,content:[[1,'请猜地点']],info:[[[2,'在亚洲']],[[3,'有山']],[[4,'临海']],[[5,'是首都']]],answer:[[6,'东京']]}]};
+    expect(validateAiTaskResponse({task:'format_convert',params:{
+      source:'第1题：请猜地点\n1. 在亚洲\n2. 有山\n3. 临海\n4. 是首都\n答案：东京',
+    }},JSON.stringify(info))).toMatchObject({candidates:[{answer:'东京',missingFields:[]}]});
+  });
+
+  it('suppresses only proven circled clue prefixes and matching section headings',()=>{
+    const question = {type:2,content:[[2,'请猜地点']],info:[[[3,'在亚洲']],[[4,'有山']],[[5,'临海']],[[6,'是首都']]],answer:[[7,'东京']]};
+    const source = '线索题\n第1题：请猜地点\n① 在亚洲\n② 有山\n③ 临海\n④ 是首都\n答案：东京';
+    const req = {task:'format_convert' as const,params:{source}};
+    expect(validateAiTaskResponse(req,JSON.stringify({questions:[question]}))).toMatchObject({unmappedLines:[]});
+    expect(validateAiTaskResponse({...req,params:{source:source.replace('有山','有山 ③附注')}},JSON.stringify({questions:[question]}))).toMatchObject({unmappedLines:[4]});
+    expect(validateAiTaskResponse({...req,params:{source:source.replace('线索题','选择题')}},JSON.stringify({questions:[question]}))).toMatchObject({unmappedLines:[1]});
+    expect(validateAiTaskResponse({...req,params:{source:'线索题'}},JSON.stringify({questions:[]}))).toMatchObject({unmappedLines:[1]});
+    expect(()=>validateAiTaskResponse({...req,params:{source:source.replace('② 有山','③ 有山')}},JSON.stringify({questions:[question]}))).toThrow();
+    const fullWrongSlot = {...question,info:[[[4,'② 有山']],null,question.info[2],question.info[3]]};
+    expect(()=>validateAiTaskResponse(req,JSON.stringify({questions:[fullWrongSlot]}))).toThrow();
+    const fullMatchingSlot = {...question,info:[question.info[0],[[4,'② 有山']],question.info[2],question.info[3]]};
+    expect(()=>validateAiTaskResponse(req,JSON.stringify({questions:[fullMatchingSlot]}))).toThrow();
+    const literalInner = {...question,info:[question.info[0],[[4,'有山 ③级']],question.info[2],question.info[3]]};
+    expect(validateAiTaskResponse({...req,params:{source:source.replace('有山','有山 ③级')}},JSON.stringify({questions:[literalInner]}))).toMatchObject({
+      candidates:[{info:['在亚洲','有山 ③级','临海','是首都']}],unmappedLines:[],
+    });
+  });
+
+  it('requires grounded review evidence and abstains for incomplete ratings',()=>{
+    const items = [{id:'q1',type:1 as const,content:'单位是什么？',answer:''}];
+    const issue = {id:'q1',severity:'error',field:'content',evidence:'单位',message:'建议说明题型'};
+    expect(validateAiTaskResponse({task:'review',params:{items}},JSON.stringify({issues:[issue]}))).toMatchObject({issues:[{severity:'warning'}]});
+    expect(()=>validateAiTaskResponse({task:'review',params:{items}},JSON.stringify({issues:[{...issue,evidence:'虚构'}]}))).toThrow();
+    expect(validateAiTaskResponse({task:'assess_difficulty',params:{items}},JSON.stringify({ratings:[{id:'q1',level:2,reason:'常见'}]}))).toMatchObject({ratings:[{id:'q1',level:null}]});
+  });
+
+  it('allows up to three distinct optional anchors per level and handles partial ratings', () => {
+    const items = [{id:'q1',type:1 as const,content:'c',answer:'a'},{id:'q2',type:1 as const,content:'d',answer:'b'}];
+    const req = {task:'assess_difficulty' as const,params:{items,anchors:[
+      {level:1 as const,content:' A '},{level:1 as const,content:'B'},{level:1 as const,content:'C'},{level:3 as const,content:'D'},
+    ]}};
+    expect(aiInput(req).anchors?.map(x=>x.content)).toEqual(['A','B','C','D']);
+    expect(()=>aiInput({...req,params:{...req.params,anchors:[...req.params.anchors,{level:1,content:'E'}]}})).toThrow();
+    expect(()=>aiInput({...req,params:{...req.params,anchors:[...req.params.anchors,{level:3,content:' A'}]}})).toThrow();
+    expect(validateAiTaskResponse(req,JSON.stringify({ratings:[{id:'q1',level:2,reason:'两步'}]}))).toMatchObject({
+      ratings:[{id:'q1',level:2},{id:'q2',level:null}],
+    });
   });
 
   it('redacts Bearer tokens, sk- keys, and explicit secrets', () => {
@@ -150,17 +175,7 @@ describe('HTTP server & mock OpenAI-compatible proxy', () => {
               {
                 message: {
                   content: JSON.stringify({
-                    questions: [
-                      {
-                        type: 1,
-                        level: 2,
-                        status: 'ready',
-                        content: '国际单位制中电阻的单位是？',
-                        answer: '欧姆',
-                        tags: ['物理'],
-                        notes: 'mock',
-                      },
-                    ],
+                    questions: [{type:1,content:[[1,'国际单位制中电阻的单位是？']],answer:[[2,'欧姆']]}],
                   }),
                 },
               },
@@ -220,8 +235,8 @@ describe('HTTP server & mock OpenAI-compatible proxy', () => {
 
   it('enforces access code, validates mock AI output, blocks redirects/BYOK SSRF, redacts secrets, and rate-limits', async () => {
     const reqBody = JSON.stringify({
-      task: 'batch_generate',
-      params: { type: 1, level: 2, topic: '电学', count: 1 },
+      task: 'format_convert',
+      params: { source: '国际单位制中电阻的单位是？\n答案：欧姆' },
     });
 
     // 1. 缺口令 -> 401
@@ -240,8 +255,8 @@ describe('HTTP server & mock OpenAI-compatible proxy', () => {
       body: reqBody,
     });
     expect(okRes.status).toBe(200);
-    const okJson = (await okRes.json()) as { questions: Array<{ status: string }> };
-    expect(okJson.questions[0].status).toBe('draft');
+    const okJson = (await okRes.json()) as { candidates: Array<{ answer: string }> };
+    expect(okJson.candidates[0].answer).toBe('欧姆');
 
     // 3. 畸形输出 -> 422
     mockMode = 'malformed';
@@ -277,8 +292,8 @@ describe('HTTP server & mock OpenAI-compatible proxy', () => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Access-Code': ACCESS_CODE },
       body: JSON.stringify({
-        task: 'batch_generate',
-        params: { type: 1, level: 1, topic: 'x', count: 1 },
+        task: 'format_convert',
+        params: { source: '测试' },
         clientConfig: { endpoint: mockUrl, model: 'test', apiKey: 'sk-user-key-123456' },
       }),
     });
